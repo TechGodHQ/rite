@@ -1,0 +1,189 @@
+{
+  "version": 1,
+  "high_water_utc_ms": 1700001000000,
+  "written_at_utc_ms": 1700000900000,
+  "watches": {
+    "accepted-duplicate": {
+      "sequence": 2,
+      "last_seen_utc_ms": 1700000200000,
+      "arm_started_utc_ms": 1700000200000,
+      "window_secs": 60,
+      "silence_deadline_utc_ms": 1700000260000,
+      "last_fired_utc_ms": 1700000250000,
+      "pending": null,
+      "last_outcome": {
+        "firing_id": "accepted-duplicate:2",
+        "sequence": 2,
+        "finished_at_utc_ms": 1700000255000,
+        "attempts_reserved": 2,
+        "result": "accepted",
+        "uncertain": true
+      }
+    },
+    "exhausted": {
+      "sequence": 3,
+      "last_seen_utc_ms": 1700000300000,
+      "arm_started_utc_ms": 1700000300000,
+      "window_secs": 60,
+      "silence_deadline_utc_ms": 1700000360000,
+      "last_fired_utc_ms": 1700000350000,
+      "pending": null,
+      "last_outcome": {
+        "firing_id": "exhausted:3",
+        "sequence": 3,
+        "finished_at_utc_ms": 1700000360000,
+        "attempts_reserved": 3,
+        "result": "retry_exhausted",
+        "uncertain": true
+      }
+    },
+    "firing-attempting": {
+      "sequence": 1,
+      "last_seen_utc_ms": 1700000020000,
+      "arm_started_utc_ms": 1700000020000,
+      "window_secs": 60,
+      "silence_deadline_utc_ms": 1700000080000,
+      "last_fired_utc_ms": 1700000080000,
+      "pending": {
+        "id": "firing-attempting:1",
+        "sequence": 1,
+        "event": {
+          "source": "monitor",
+          "event_type": "deadline_exceeded",
+          "action": null,
+          "timestamp": "2023-11-14T22:14:40Z",
+          "severity": "warning",
+          "title": "Watch firing-attempting deadline exceeded",
+          "body": null,
+          "metadata": {
+            "watch_name": "firing-attempting",
+            "firing_id": "firing-attempting:1"
+          }
+        },
+        "created_at_utc_ms": 1700000080000,
+        "action_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attempts_reserved": 1,
+        "uncertain": false,
+        "phase": {
+          "phase": "attempting",
+          "reserved_at_utc_ms": 1700000090000,
+          "recovery_at_utc_ms": 1700000105000
+        }
+      },
+      "last_outcome": null
+    },
+    "firing-ready": {
+      "sequence": 1,
+      "last_seen_utc_ms": 1700000010000,
+      "arm_started_utc_ms": 1700000010000,
+      "window_secs": 60,
+      "silence_deadline_utc_ms": 1700000070000,
+      "last_fired_utc_ms": 1700000070000,
+      "pending": {
+        "id": "firing-ready:1",
+        "sequence": 1,
+        "event": {
+          "source": "monitor",
+          "event_type": "deadline_exceeded",
+          "action": null,
+          "timestamp": "2023-11-14T22:14:30Z",
+          "severity": "warning",
+          "title": "Watch firing-ready deadline exceeded",
+          "body": null,
+          "metadata": {
+            "watch_name": "firing-ready",
+            "firing_id": "firing-ready:1"
+          }
+        },
+        "created_at_utc_ms": 1700000070000,
+        "action_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attempts_reserved": 0,
+        "uncertain": false,
+        "phase": {
+          "phase": "ready",
+          "eligible_utc_ms": 1700000070000
+        }
+      },
+      "last_outcome": null
+    },
+    "never-seen": {
+      "sequence": 0,
+      "last_seen_utc_ms": null,
+      "arm_started_utc_ms": 1700000000000,
+      "window_secs": 60,
+      "silence_deadline_utc_ms": 1700000060000,
+      "last_fired_utc_ms": null,
+      "pending": null,
+      "last_outcome": null
+    },
+    "overdue": {
+      "sequence": 0,
+      "last_seen_utc_ms": null,
+      "arm_started_utc_ms": 1700000000000,
+      "window_secs": 60,
+      "silence_deadline_utc_ms": 1700000060000,
+      "last_fired_utc_ms": null,
+      "pending": null,
+      "last_outcome": null
+    },
+    "removed": {
+      "sequence": 1,
+      "last_seen_utc_ms": 1700000400000,
+      "arm_started_utc_ms": 1700000400000,
+      "window_secs": 60,
+      "silence_deadline_utc_ms": 1700000460000,
+      "last_fired_utc_ms": 1700000450000,
+      "pending": null,
+      "last_outcome": {
+        "firing_id": "removed:1",
+        "sequence": 1,
+        "finished_at_utc_ms": 1700000455000,
+        "attempts_reserved": 1,
+        "result": "removed",
+        "uncertain": true
+      }
+    },
+    "retry-wait": {
+      "sequence": 2,
+      "last_seen_utc_ms": 1700000100000,
+      "arm_started_utc_ms": 1700000100000,
+      "window_secs": 60,
+      "silence_deadline_utc_ms": 1700000160000,
+      "last_fired_utc_ms": 1700000150000,
+      "pending": {
+        "id": "retry-wait:2",
+        "sequence": 2,
+        "event": {
+          "source": "monitor",
+          "event_type": "deadline_exceeded",
+          "action": null,
+          "timestamp": "2023-11-14T22:15:50Z",
+          "severity": "warning",
+          "title": "Watch retry-wait deadline exceeded",
+          "body": null,
+          "metadata": {
+            "watch_name": "retry-wait",
+            "firing_id": "retry-wait:2"
+          }
+        },
+        "created_at_utc_ms": 1700000150000,
+        "action_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attempts_reserved": 1,
+        "uncertain": true,
+        "phase": {
+          "phase": "waiting",
+          "outcome_at_utc_ms": 1700000151000,
+          "retry_at_utc_ms": 1700000156000
+        }
+      },
+      "last_outcome": {
+        "firing_id": "retry-wait:1",
+        "sequence": 1,
+        "finished_at_utc_ms": 1700000140000,
+        "attempts_reserved": 1,
+        "result": "accepted",
+        "uncertain": false
+      }
+    }
+  }
+}

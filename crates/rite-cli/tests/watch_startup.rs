@@ -346,3 +346,186 @@ fn generated_read_command_never_initializes_or_locks_watch_state() {
     assert!(!state_path.with_extension("json.lock").exists());
     fs::remove_dir_all(directory).expect("remove synthetic fixture");
 }
+
+#[test]
+fn generated_watch_reads_project_the_committed_fixture_without_mutation() {
+    let directory = temp_dir();
+    let state_path = directory.join("watch-state.json");
+    let config_path = directory.join("rite.toml");
+    fs::write(
+        &config_path,
+        include_str!("../../../tests/fixtures/watch-read/watch-read.toml"),
+    )
+    .expect("write committed fixture configuration");
+    fs::write(
+        &state_path,
+        include_bytes!("../../../tests/fixtures/watch-read/watch-state.json"),
+    )
+    .expect("write committed fixture state");
+    let before_bytes = fs::read(&state_path).expect("fixture bytes");
+    let before_modified = fs::metadata(&state_path)
+        .expect("fixture metadata")
+        .modified()
+        .expect("fixture mtime");
+
+    let listed = Command::new(env!("CARGO_BIN_EXE_rite"))
+        .args([
+            "--config",
+            config_path.to_str().expect("config path is UTF-8"),
+            "list-watches",
+        ])
+        .current_dir(&directory)
+        .output()
+        .expect("run generated list-watches");
+    assert!(
+        listed.status.success(),
+        "list-watches failed: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let listed: serde_json::Value =
+        serde_json::from_slice(&listed.stdout).expect("list-watches JSON");
+    assert_eq!(listed["observation_kind"], "durable_snapshot");
+    assert_eq!(listed["snapshot_version"], 1);
+    assert_eq!(listed["snapshot_written_at"], 1_700_000_900_000_i64);
+    assert_eq!(listed["watches"].as_array().expect("watches").len(), 8);
+    let retry_wait = listed["watches"]
+        .as_array()
+        .expect("watches")
+        .iter()
+        .find(|watch| watch["name"] == "retry-wait")
+        .expect("retry-wait projected");
+    assert_eq!(retry_wait["status"], "firing");
+    assert_eq!(retry_wait["next_deadline"], 1_700_000_160_000_i64);
+    assert_eq!(retry_wait["pending"]["phase"], "waiting");
+    assert_eq!(retry_wait["pending"]["retry_at"], 1_700_000_156_000_i64);
+    assert!(!listed.to_string().contains("action_fingerprint"));
+
+    let single = Command::new(env!("CARGO_BIN_EXE_rite"))
+        .args([
+            "--config",
+            config_path.to_str().expect("config path is UTF-8"),
+            "get-watch",
+            "firing-attempting",
+        ])
+        .current_dir(&directory)
+        .output()
+        .expect("run generated get-watch");
+    assert!(single.status.success());
+    let single: serde_json::Value = serde_json::from_slice(&single.stdout).expect("get-watch JSON");
+    assert_eq!(single["watch"]["name"], "firing-attempting");
+    assert_eq!(single["watch"]["pending"]["phase"], "attempting");
+    assert_eq!(
+        single["watch"]["pending"]["recovery_at"],
+        1_700_000_105_000_i64
+    );
+
+    let unknown = Command::new(env!("CARGO_BIN_EXE_rite"))
+        .args([
+            "--config",
+            config_path.to_str().expect("config path is UTF-8"),
+            "get-watch",
+            "not-configured",
+        ])
+        .current_dir(&directory)
+        .output()
+        .expect("run unknown get-watch");
+    assert_eq!(unknown.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&unknown.stdout).expect("error JSON"),
+        serde_json::json!({ "error": "watch not found: not-configured" })
+    );
+
+    assert_eq!(
+        fs::read(&state_path).expect("post-read bytes"),
+        before_bytes,
+        "generated reads never rewrite durable state"
+    );
+    assert_eq!(
+        fs::metadata(&state_path)
+            .expect("post-read metadata")
+            .modified()
+            .expect("post-read mtime"),
+        before_modified,
+        "generated reads never touch durable state"
+    );
+    assert!(
+        !state_path.with_extension("json.lock").exists(),
+        "generated reads never create the writer lock"
+    );
+    fs::remove_dir_all(directory).expect("remove fixture directory");
+}
+
+#[test]
+fn generated_watch_reads_fail_closed_on_missing_corrupt_and_unsupported_state() {
+    let directory = temp_dir();
+    let config_path = directory.join("rite.toml");
+    let state_path = directory.join("watch-state.json");
+    fs::write(
+        &config_path,
+        include_str!("../../../tests/fixtures/watch-read/watch-read.toml"),
+    )
+    .expect("write fixture configuration");
+
+    for (case, state_bytes) in [
+        ("missing", None),
+        ("corrupt", Some(b"{not json".as_slice())),
+        (
+            "unsupported",
+            Some(
+                br#"{"version":99,"high_water_utc_ms":1,"written_at_utc_ms":1,"watches":{}}"#
+                    .as_slice(),
+            ),
+        ),
+    ] {
+        match state_bytes {
+            Some(bytes) => fs::write(&state_path, bytes).expect("write invalid state"),
+            None => {
+                let _ = fs::remove_file(&state_path);
+            }
+        }
+        for command in [vec!["list-watches"], vec!["get-watch", "retry-wait"]] {
+            let mut args = vec![
+                "--config",
+                config_path.to_str().expect("config path is UTF-8"),
+            ];
+            args.extend(command.iter());
+            let result = Command::new(env!("CARGO_BIN_EXE_rite"))
+                .args(args)
+                .current_dir(&directory)
+                .output()
+                .expect("run generated watch read");
+            assert_eq!(
+                result.status.code(),
+                Some(1),
+                "{case} state must fail closed"
+            );
+            let error: serde_json::Value =
+                serde_json::from_slice(&result.stdout).expect("structured error JSON");
+            assert_eq!(error["error"], "watch state is unavailable or invalid");
+        }
+    }
+    fs::remove_dir_all(directory).expect("remove fixture directory");
+}
+
+#[test]
+fn generated_list_watches_returns_an_empty_list_with_no_configured_watches() {
+    let directory = temp_dir();
+    let config_path = directory.join("rite.toml");
+    fs::write(&config_path, "[[rites]]\nname = \"unrelated\"\nsource = \"github\"\nmatch = { event_type = \"push\" }\naction = { type = \"http_post\", url = \"http://127.0.0.1:9/hook\" }\n")
+        .expect("write no-watch configuration");
+    let result = Command::new(env!("CARGO_BIN_EXE_rite"))
+        .args([
+            "--config",
+            config_path.to_str().expect("config path is UTF-8"),
+            "list-watches",
+        ])
+        .current_dir(&directory)
+        .output()
+        .expect("run generated list-watches");
+    assert!(result.status.success());
+    let listed: serde_json::Value =
+        serde_json::from_slice(&result.stdout).expect("list-watches JSON");
+    assert_eq!(listed["observation_kind"], "durable_snapshot");
+    assert_eq!(listed["watches"], serde_json::json!([]));
+    fs::remove_dir_all(directory).expect("remove fixture directory");
+}

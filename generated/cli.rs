@@ -10,8 +10,12 @@ pub enum GeneratedCommand {
     ListSources(ListSourcesArgs),
     /// List configured rites (event-to-action handlers).
     ListHandlers(ListHandlersArgs),
+    /// List configured dead-man watches projected from the committed durable snapshot.
+    ListWatches(ListWatchesArgs),
     /// Get one configured rite by ID.
     GetHandler(GetHandlerArgs),
+    /// Get one configured dead-man watch projected from the committed durable snapshot.
+    GetWatch(GetWatchArgs),
 }
 
 impl GeneratedCommand {
@@ -19,7 +23,9 @@ impl GeneratedCommand {
         match self {
             Self::ListSources(_) => "list_sources",
             Self::ListHandlers(_) => "list_handlers",
+            Self::ListWatches(_) => "list_watches",
             Self::GetHandler(_) => "get_handler",
+            Self::GetWatch(_) => "get_watch",
         }
     }
 
@@ -27,7 +33,9 @@ impl GeneratedCommand {
         match self {
             Self::ListSources(_args) => serde_json::json!({}),
             Self::ListHandlers(_args) => serde_json::json!({}),
+            Self::ListWatches(_args) => serde_json::json!({}),
             Self::GetHandler(args) => serde_json::json!({"handler_id": args.handler_id.clone()}),
+            Self::GetWatch(args) => serde_json::json!({"name": args.name.clone()}),
         }
     }
 }
@@ -41,7 +49,17 @@ pub struct ListHandlersArgs {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct ListWatchesArgs {
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
 pub struct GetHandlerArgs {
     /// Handler ID to fetch.
     pub handler_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct GetWatchArgs {
+    /// Watch name to fetch.
+    pub name: String,
 }

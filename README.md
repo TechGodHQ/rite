@@ -42,9 +42,11 @@ Endpoints:
 - `GET /health` — returns `ok`
 - `GET /status` — live process-local event/action counters (HTTP-only)
 - `GET /sources` — configured source adapters
+- `GET /watches` — configured dead-man watches projected from the committed durable snapshot
+- `GET /watches/{name}` — one configured dead-man watch projected from the committed durable snapshot
 - `POST /event/github` — authenticated GitHub webhook ingress using `X-Hub-Signature-256`
 - `POST /event/uptime_kuma` — authenticated Uptime Kuma webhook ingress using base64 `Signature` HMAC-SHA256
-- `POST /mcp` — stateless MCP Streamable HTTP endpoint serving the generated read tools (`list_sources`, `list_handlers`, `get_handler`) on the same listener
+- `POST /mcp` — stateless MCP Streamable HTTP endpoint serving the generated read tools (`list_sources`, `list_handlers`, `get_handler`, `list_watches`, `get_watch`) on the same listener
 
 ### Process status
 
@@ -68,15 +70,29 @@ no HTTP server or webhook secret is required:
 cargo run -p rite-cli -- list-sources --config rite.example.toml
 cargo run -p rite-cli -- list-handlers --config rite.example.toml
 cargo run -p rite-cli -- get-handler github-pr-opened --config rite.example.toml
+cargo run -p rite-cli -- list-watches --config rite.toml
+cargo run -p rite-cli -- get-watch builder-01 --config rite.toml
 ```
+
+`list-watches` and `get-watch` project the last committed durable watch snapshot
+read-only. Each response carries `observation_kind: "durable_snapshot"`,
+`snapshot_version` and `snapshot_written_at`; per-watch fields include `name`,
+`enabled`, `window_secs`, `last_seen`, `next_deadline` (the persisted silence
+boundary, never recomputed at read time), `last_fired_at`, `pending`,
+`last_outcome` and `status` (`armed`, `firing` or `degraded`). Timestamps are
+integer Unix milliseconds UTC. The read path never locks, creates, repairs,
+arms or evaluates watch state; missing, corrupt, unsupported or incomplete
+state returns one structured state-unavailable error. Zero configured watches
+returns an empty list, and an unconfigured name is not found.
 
 `rite serve --config rite.toml --github-webhook-secret "$RITE_GITHUB_WEBHOOK_SECRET"` explicitly
 starts the server; omitting the subcommand remains equivalent for compatibility.
 
 The same running server exposes an MCP Streamable HTTP endpoint at `POST /mcp` on the shared
 listener. It serves the committed `generated/mcp.json` manifest through the `hydra-mcp-http`
-runtime with server name `rite`: `tools/list` returns exactly `list_sources`, `list_handlers`, and
-`get_handler`, and `tools/call` dispatches through the same `execute_operation` implementation as
+runtime with server name `rite`: `tools/list` returns exactly `list_sources`, `list_handlers`,
+`get_handler`, `list_watches`, and `get_watch`, and `tools/call` dispatches through the same
+`execute_operation` implementation as
 the HTTP and CLI surfaces. Requests must be JSON-RPC 2.0 POSTs with `Content-Type:
 application/json`, `Accept: application/json, text/event-stream`, `MCP-Protocol-Version:
 2026-07-28`, and the matching `Mcp-Method` (plus `Mcp-Name` for tool calls); any request that

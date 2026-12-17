@@ -3,8 +3,12 @@
     "get_handler": {
       "handler_id": "path"
     },
+    "get_watch": {
+      "name": "path"
+    },
     "list_handlers": {},
-    "list_sources": {}
+    "list_sources": {},
+    "list_watches": {}
   },
   "tools": [
     {
@@ -28,6 +32,16 @@
       "name": "list_handlers"
     },
     {
+      "description": "List configured dead-man watches projected from the committed durable snapshot.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_watches"
+    },
+    {
       "description": "Get one configured rite by ID.",
       "inputSchema": {
         "additionalProperties": false,
@@ -43,6 +57,23 @@
         "type": "object"
       },
       "name": "get_handler"
+    },
+    {
+      "description": "Get one configured dead-man watch projected from the committed durable snapshot.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "Watch name to fetch.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "get_watch"
     }
   ]
 }

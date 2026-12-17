@@ -58,6 +58,13 @@ export interface ListHandlersParams {
 /** Result type declared as `Vec<RiteHandler>`. */
 export type ListHandlersResult = Array<RiteHandler>;
 
+/** List configured dead-man watches projected from the committed durable snapshot. */
+export interface ListWatchesParams {
+}
+
+/** Result type declared as `Value`. */
+export type ListWatchesResult = JsonValue;
+
 /** Get one configured rite by ID. */
 export interface GetHandlerParams {
   handler_id: string;
@@ -65,6 +72,14 @@ export interface GetHandlerParams {
 
 /** Result type declared as `RiteHandler`. */
 export type GetHandlerResult = RiteHandler;
+
+/** Get one configured dead-man watch projected from the committed durable snapshot. */
+export interface GetWatchParams {
+  name: string;
+}
+
+/** Result type declared as `Value`. */
+export type GetWatchResult = JsonValue;
 
 /** Typed fetch client for the operations declared by this project. */
 export class HydraClient {
@@ -94,9 +109,25 @@ export class HydraClient {
     });
   }
 
+  /** List configured dead-man watches projected from the committed durable snapshot. */
+  async listWatches(): Promise<ListWatchesResult> {
+    const url = this.makeUrl("/watches");
+    return this.request(url, {
+      method: "GET",
+    });
+  }
+
   /** Get one configured rite by ID. */
   async getHandler(params: GetHandlerParams): Promise<GetHandlerResult> {
     const url = this.makeUrl("/handlers/" + encodeURIComponent(String(params.handler_id)));
+    return this.request(url, {
+      method: "GET",
+    });
+  }
+
+  /** Get one configured dead-man watch projected from the committed durable snapshot. */
+  async getWatch(params: GetWatchParams): Promise<GetWatchResult> {
+    const url = this.makeUrl("/watches/" + encodeURIComponent(String(params.name)));
     return this.request(url, {
       method: "GET",
     });

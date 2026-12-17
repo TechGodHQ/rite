@@ -1,0 +1,61 @@
+# Runner-controlled watch-bearing configuration for COD-483 read acceptance.
+# The state file is the committed COD-482-format fixture in this directory.
+
+[watch_state]
+path = "watch-state.json"
+
+[[watches]]
+name = "accepted-duplicate"
+watch_source = ["github"]
+match = { event_type = "push" }
+window_secs = 60
+action = { type = "http_post", url = "http://127.0.0.1:9/watch" }
+
+[[watches]]
+name = "exhausted"
+watch_source = ["github"]
+match = { event_type = "push" }
+window_secs = 60
+action = { type = "http_post", url = "http://127.0.0.1:9/watch" }
+
+[[watches]]
+name = "firing-attempting"
+watch_source = ["github"]
+match = { event_type = "push" }
+window_secs = 60
+action = { type = "http_post", url = "http://127.0.0.1:9/watch" }
+
+[[watches]]
+name = "firing-ready"
+watch_source = ["github"]
+match = { event_type = "push" }
+window_secs = 60
+action = { type = "http_post", url = "http://127.0.0.1:9/watch" }
+
+[[watches]]
+name = "never-seen"
+watch_source = ["github"]
+match = { event_type = "push" }
+window_secs = 60
+action = { type = "http_post", url = "http://127.0.0.1:9/watch" }
+
+[[watches]]
+name = "overdue"
+watch_source = ["github"]
+match = { event_type = "push" }
+window_secs = 60
+action = { type = "http_post", url = "http://127.0.0.1:9/watch" }
+
+[[watches]]
+name = "removed"
+watch_source = ["github"]
+match = { event_type = "push" }
+window_secs = 60
+action = { type = "http_post", url = "http://127.0.0.1:9/watch" }
+
+[[watches]]
+name = "retry-wait"
+watch_source = ["github"]
+match = { event_type = "push" }
+window_secs = 60
+action = { type = "http_post", url = "http://127.0.0.1:9/watch" }

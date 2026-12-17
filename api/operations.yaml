@@ -16,6 +16,13 @@ operations:
     read: true
     output_type: Vec<RiteHandler>
     parameters: []
+  - name: list_watches
+    description: List configured dead-man watches projected from the committed durable snapshot.
+    method: GET
+    path: /watches
+    read: true
+    output_type: Value
+    parameters: []
   - name: get_handler
     description: Get one configured rite by ID.
     method: GET
@@ -25,6 +32,18 @@ operations:
     parameters:
       - name: handler_id
         description: Handler ID to fetch.
+        type: string
+        required: true
+        location: path
+  - name: get_watch
+    description: Get one configured dead-man watch projected from the committed durable snapshot.
+    method: GET
+    path: /watches/{name}
+    read: true
+    output_type: Value
+    parameters:
+      - name: name
+        description: Watch name to fetch.
         type: string
         required: true
         location: path
