@@ -876,8 +876,7 @@ fn template_value(field: &str, event: &RiteEvent) -> String {
         field => field
             .strip_prefix("metadata.")
             .and_then(|path| template_metadata_value(path, &event.metadata))
-            .map(json_value_text)
-            .unwrap_or_default(),
+            .map_or_default(json_value_text),
     }
 }
 
