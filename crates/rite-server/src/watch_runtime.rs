@@ -687,7 +687,7 @@ impl WatchService {
     }
 }
 
-fn read_state_file(path: &Path) -> Result<Option<WatchFile>, RuntimeError> {
+pub(crate) fn read_state_file(path: &Path) -> Result<Option<WatchFile>, RuntimeError> {
     let file = match fs::read(path) {
         Ok(bytes) => {
             let file: WatchFile =

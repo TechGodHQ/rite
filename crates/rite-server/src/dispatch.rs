@@ -76,6 +76,13 @@ impl OperationError {
             message: message.into(),
         }
     }
+
+    fn service_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+        }
+    }
 }
 
 /// The single dispatch every generated surface funnels through.
@@ -95,6 +102,7 @@ pub async fn execute_operation(
     match operation {
         "list_sources" => list_sources(state).await,
         "list_handlers" => list_handlers(state).await,
+        "list_watches" => list_watches(state).await,
         "get_status" => Ok(crate::status_snapshot(state)),
         "get_handler" => {
             let handler_id = input
@@ -102,6 +110,13 @@ pub async fn execute_operation(
                 .get("handler_id")
                 .ok_or_else(|| OperationError::bad_request("missing path parameter: handler_id"))?;
             get_handler(state, handler_id).await
+        }
+        "get_watch" => {
+            let name = input
+                .path
+                .get("name")
+                .ok_or_else(|| OperationError::bad_request("missing path parameter: name"))?;
+            get_watch(state, name).await
         }
         other => Err(OperationError::not_found(format!(
             "unknown operation: {other}"
@@ -330,4 +345,35 @@ async fn get_handler(state: &AppState, handler_id: &str) -> Result<Value, Operat
         .find(|handler| handler.name == handler_id)
         .map(|handler| serde_json::to_value(handler).unwrap_or(Value::Null))
         .ok_or_else(|| OperationError::not_found(format!("handler not found: {handler_id}")))
+}
+
+#[allow(clippy::unused_async)]
+async fn list_watches(state: &AppState) -> Result<Value, OperationError> {
+    crate::watch_read::list_watches(
+        &state.metrics.watch_configs,
+        state.metrics.watch_state_path.as_deref(),
+    )
+    .map_err(watch_read_error)
+}
+
+#[allow(clippy::unused_async)]
+async fn get_watch(state: &AppState, name: &str) -> Result<Value, OperationError> {
+    crate::watch_read::get_watch(
+        &state.metrics.watch_configs,
+        state.metrics.watch_state_path.as_deref(),
+        name,
+    )
+    .map_err(watch_read_error)
+}
+
+fn watch_read_error(error: crate::watch_read::WatchReadError) -> OperationError {
+    use crate::watch_read::WatchReadError;
+    match error {
+        WatchReadError::StateUnavailable => {
+            OperationError::service_unavailable("watch state is unavailable or invalid")
+        }
+        WatchReadError::NotFound(name) => {
+            OperationError::not_found(format!("watch not found: {name}"))
+        }
+    }
 }

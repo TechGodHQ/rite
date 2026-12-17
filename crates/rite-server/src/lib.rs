@@ -2,6 +2,7 @@
 
 pub mod dispatch;
 pub mod mcp;
+mod watch_read;
 mod watch_runtime;
 use watch_runtime::{ActionDispatchGate, ActionDispatchPermit, WatchService};
 
@@ -1981,6 +1982,118 @@ action = { type = "http_post", url = "https://example.test/hook?token=PRIVATE_CO
         .await
         .expect("get_handler succeeds");
         assert_eq!(get, listed[0]);
+    }
+
+    #[tokio::test]
+    async fn generated_router_exposes_watch_reads() {
+        for route in [
+            ("list_watches", "GET", "/watches"),
+            ("get_watch", "GET", "/watches/{name}"),
+        ] {
+            assert!(
+                crate::dispatch::generated::GENERATED_ROUTES
+                    .iter()
+                    .any(|candidate| {
+                        candidate.name == route.0
+                            && candidate.method == route.1
+                            && candidate.path == route.2
+                    }),
+                "generated route declaration is missing {route:?}"
+            );
+        }
+        let state = configured_state("secret", RiteConfig::default()).expect("valid state");
+        let app = app(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/watches")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("watch body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("watch JSON");
+        assert_eq!(body["observation_kind"], "durable_snapshot");
+        assert_eq!(body["watches"], serde_json::json!([]));
+
+        let response = app
+            .oneshot(
+                Request::get("/watches/anything")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("error JSON");
+        assert_eq!(body["error"], "watch not found: anything");
+    }
+
+    #[tokio::test]
+    async fn generated_http_watch_reads_project_the_committed_fixture() {
+        let directory = std::env::temp_dir().join(format!(
+            "rite-cod483-http-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).expect("create fixture directory");
+        let state_path = directory.join("watch-state.json");
+        std::fs::write(
+            &state_path,
+            include_bytes!("../../../tests/fixtures/watch-read/watch-state.json"),
+        )
+        .expect("write fixture state");
+        let config_text = include_str!("../../../tests/fixtures/watch-read/watch-read.toml")
+            .replace(
+                "path = \"watch-state.json\"",
+                &format!("path = \"{}\"", state_path.display()),
+            );
+        let config = load_config(&config_text).expect("fixture configuration parses");
+        let state = configured_state("secret", config).expect("fixture state configures");
+        let response = crate::dispatch::execute_operation_http(
+            &state,
+            "list_watches",
+            crate::dispatch::generated::GeneratedOperationInput::default(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("watch body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("watch JSON");
+        assert_eq!(body["snapshot_version"], 1);
+        assert_eq!(body["watches"].as_array().expect("watches").len(), 8);
+        assert!(
+            body["watches"]
+                .as_array()
+                .expect("watches")
+                .iter()
+                .any(
+                    |watch| watch["name"] == "retry-wait" && watch["pending"]["phase"] == "waiting"
+                )
+        );
+
+        let response = crate::dispatch::execute_operation_http(
+            &state,
+            "get_watch",
+            crate::dispatch::generated::GeneratedOperationInput {
+                path: BTreeMap::from([(String::from("name"), String::from("missing"))]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(directory).expect("remove fixture directory");
     }
 
     async fn assert_iris_watch_admissions(state: &AppState, path: &std::path::Path, expected: u64) {

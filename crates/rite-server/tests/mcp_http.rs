@@ -183,7 +183,16 @@ async fn discover_and_list(address: SocketAddr) {
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
-    assert_eq!(names, ["list_sources", "list_handlers", "get_handler"]);
+    assert_eq!(
+        names,
+        [
+            "list_sources",
+            "list_handlers",
+            "list_watches",
+            "get_handler",
+            "get_watch"
+        ]
+    );
     println!("POST tools/list => HTTP {list_status}; {list}");
 }
 
@@ -282,4 +291,63 @@ async fn independent_loopback_client_discovers_lists_and_calls_rite() {
 
     shutdown.send(()).unwrap();
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_watch_reads_share_the_committed_projection() {
+    let directory = std::env::temp_dir().join(format!(
+        "rite-cod483-mcp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).expect("create fixture directory");
+    let state_path = directory.join("watch-state.json");
+    std::fs::write(
+        &state_path,
+        include_bytes!("../../../tests/fixtures/watch-read/watch-state.json"),
+    )
+    .expect("write fixture state");
+    let config_text = include_str!("../../../tests/fixtures/watch-read/watch-read.toml").replace(
+        "path = \"watch-state.json\"",
+        &format!("path = \"{}\"", state_path.display()),
+    );
+    let config = load_config(&config_text).expect("fixture configuration parses");
+    let state = configured_state("synthetic-webhook-secret", config).expect("fixture state");
+
+    let tools: Value =
+        serde_json::from_str(rite_server::mcp::GENERATED_MCP_JSON).expect("generated manifest");
+    let locations = rite_server::mcp::mcp_locations(&tools);
+    let via_mcp = rite_server::mcp::dispatch_mcp_tool(
+        &state,
+        &locations,
+        "list_watches".to_owned(),
+        json!({}),
+    )
+    .await
+    .expect("MCP list_watches succeeds");
+    let via_dispatch = rite_server::dispatch::execute_operation(
+        &state,
+        "list_watches",
+        rite_server::dispatch::OperationInput::default(),
+    )
+    .await
+    .expect("REST list_watches succeeds");
+    assert_eq!(via_mcp, via_dispatch);
+    assert_eq!(via_mcp["watches"].as_array().expect("watches").len(), 8);
+
+    let via_mcp = rite_server::mcp::dispatch_mcp_tool(
+        &state,
+        &locations,
+        "get_watch".to_owned(),
+        json!({ "name": "retry-wait" }),
+    )
+    .await
+    .expect("MCP get_watch succeeds");
+    assert_eq!(via_mcp["watch"]["name"], "retry-wait");
+    assert_eq!(via_mcp["watch"]["pending"]["phase"], "waiting");
+
+    std::fs::remove_dir_all(directory).expect("remove fixture directory");
 }

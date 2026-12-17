@@ -40,7 +40,9 @@ pub struct GeneratedRawOperationInput {
 pub const GENERATED_ROUTES: &[GeneratedRoute] = &[
     GeneratedRoute { name: "list_sources", method: "GET", path: "/sources" },
     GeneratedRoute { name: "list_handlers", method: "GET", path: "/handlers" },
+    GeneratedRoute { name: "list_watches", method: "GET", path: "/watches" },
     GeneratedRoute { name: "get_handler", method: "GET", path: "/handlers/{handler_id}" },
+    GeneratedRoute { name: "get_watch", method: "GET", path: "/watches/{name}" },
     GeneratedRoute { name: "get_status", method: "GET", path: "/status" },
     GeneratedRoute { name: "receive_event", method: "POST", path: "/event/{source}" },
 ];
@@ -49,7 +51,9 @@ pub fn generated_router() -> Router<crate::AppState> {
     Router::new()
         .route("/sources", get(list_sources))
         .route("/handlers", get(list_handlers))
+        .route("/watches", get(list_watches))
         .route("/handlers/{handler_id}", get(get_handler))
+        .route("/watches/{name}", get(get_watch))
         .route("/status", get(get_status))
         .route("/event/{source}", post(receive_event))
 }
@@ -84,6 +88,21 @@ async fn list_handlers(
     .await
 }
 
+async fn list_watches(
+    State(state): State<crate::AppState>,
+) -> Response {
+    crate::dispatch::execute_operation_http(
+        &state,
+        "list_watches",
+        GeneratedOperationInput {
+            path: BTreeMap::new(),
+            query: BTreeMap::new(),
+            body: Value::Null,
+        },
+    )
+    .await
+}
+
 async fn get_handler(
     State(state): State<crate::AppState>,
     Path(path): Path<BTreeMap<String, String>>,
@@ -91,6 +110,22 @@ async fn get_handler(
     crate::dispatch::execute_operation_http(
         &state,
         "get_handler",
+        GeneratedOperationInput {
+            path,
+            query: BTreeMap::new(),
+            body: Value::Null,
+        },
+    )
+    .await
+}
+
+async fn get_watch(
+    State(state): State<crate::AppState>,
+    Path(path): Path<BTreeMap<String, String>>,
+) -> Response {
+    crate::dispatch::execute_operation_http(
+        &state,
+        "get_watch",
         GeneratedOperationInput {
             path,
             query: BTreeMap::new(),
