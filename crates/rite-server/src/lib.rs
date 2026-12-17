@@ -2352,7 +2352,7 @@ path = "state.json"
 
 [sources.iris]
 enabled = false
-base_url = "http://127.0.0.1:3000"
+base_url = "http://127.0.0.1:9876"
 
 [[watches]]
 name = "disabled-iris"

@@ -23,7 +23,7 @@ action = { type = "http_post", url = "https://example.test/hooks/pr" }
 
 [sources.iris]
 enabled = true
-base_url = "http://127.0.0.1:3000"
+base_url = "http://127.0.0.1:9876"
 
 # Required when this ingress source is enabled.
 [sources.uptime_kuma]
@@ -222,7 +222,7 @@ action = { type = "http_post", url = "https://hooks.example.test/dead-man" }
 
 [sources.iris]
 enabled = true
-base_url = "http://127.0.0.1:3000"
+base_url = "http://127.0.0.1:9876"
 ```
 
 State is versioned, written with private file permissions, atomically replaced
