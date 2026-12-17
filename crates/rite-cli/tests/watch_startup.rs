@@ -2,17 +2,18 @@ use std::{
     fs,
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
+const SAVED_ACTION_URL: &str = "http://127.0.0.1:9/watch";
 
 struct ChildGuard(Child);
 
@@ -35,6 +36,121 @@ fn temp_dir() -> PathBuf {
             return path;
         }
     }
+}
+
+/// Reproduce the durable action identity exactly as `rite-core` serializes one
+/// `RiteAction::HttpPost` with default headers/body fields.
+fn saved_action_fingerprint() -> String {
+    let serialized = format!(
+        r#"{{"type":"http_post","url":"{SAVED_ACTION_URL}","headers":{{}},"body_template":null}}"#
+    );
+    hex::encode(Sha256::digest(serialized.as_bytes()))
+}
+
+/// Seed one durable watch with a pending firing created under `SAVED_ACTION_URL`
+/// and write a serve configuration using `configured_action_url`.
+fn write_action_snapshot_fixture(
+    directory: &Path,
+    name: &str,
+    configured_action_url: &str,
+) -> (PathBuf, PathBuf, Vec<u8>) {
+    let state_path = directory.join("watch-state.json");
+    let config_path = directory.join("rite.toml");
+    let config = format!(
+        "[watch_state]\npath = \"{}\"\n\n[[watches]]\nname = \"{}\"\nwatch_source = [\"github\"]\nmatch = {{ event_type = \"push\" }}\nwindow_secs = 60\naction = {{ type = \"http_post\", url = \"{}\" }}\n",
+        state_path.display(),
+        name,
+        configured_action_url
+    );
+    fs::write(&config_path, config).expect("write synthetic config");
+
+    let mut watches = serde_json::Map::new();
+    watches.insert(
+        name.to_owned(),
+        serde_json::json!({
+            "sequence": 1,
+            "last_seen_utc_ms": 1_700_000_010_000_i64,
+            "arm_started_utc_ms": 1_700_000_010_000_i64,
+            "window_secs": 60,
+            "silence_deadline_utc_ms": 1_700_000_070_000_i64,
+            "last_fired_utc_ms": 1_700_000_070_000_i64,
+            "pending": {
+                "id": format!("{name}:1"),
+                "sequence": 1,
+                "event": {
+                    "source": "monitor",
+                    "event_type": "deadline_exceeded",
+                    "action": null,
+                    "timestamp": "2023-11-14T22:14:30Z",
+                    "severity": "warning",
+                    "title": format!("Watch {name} deadline exceeded"),
+                    "body": null,
+                    "metadata": {
+                        "watch_name": name,
+                        "firing_id": format!("{name}:1")
+                    }
+                },
+                "created_at_utc_ms": 1_700_000_070_000_i64,
+                "action_fingerprint": saved_action_fingerprint(),
+                "attempts_reserved": 0,
+                "uncertain": false,
+                "phase": {
+                    "phase": "ready",
+                    "eligible_utc_ms": 1_700_000_070_000_i64
+                }
+            },
+            "last_outcome": null
+        }),
+    );
+    let state = serde_json::json!({
+        "version": 1,
+        "high_water_utc_ms": 1_700_001_000_000_i64,
+        "written_at_utc_ms": 1_700_000_900_000_i64,
+        "watches": watches
+    });
+    let state_bytes = serde_json::to_vec_pretty(&state).expect("serialize synthetic state");
+    fs::write(&state_path, &state_bytes).expect("write synthetic state");
+    (state_path, config_path, state_bytes)
+}
+
+fn assert_durable_state_unchanged(
+    state_path: &Path,
+    name: &str,
+    before_bytes: &[u8],
+    before_sha: &str,
+    before_modified: std::time::SystemTime,
+    before_state: &serde_json::Value,
+) {
+    assert_eq!(
+        fs::read(state_path).expect("post-failure bytes"),
+        before_bytes,
+        "failed startup never rewrites durable state"
+    );
+    let after_sha = hex::encode(Sha256::digest(
+        fs::read(state_path).expect("post-failure bytes for hash"),
+    ));
+    assert_eq!(after_sha, before_sha, "durable state SHA-256 is unchanged");
+    assert_eq!(
+        fs::metadata(state_path)
+            .expect("post-failure metadata")
+            .modified()
+            .expect("post-failure mtime"),
+        before_modified,
+        "failed startup never touches durable state"
+    );
+
+    let after_state: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_path).expect("post-failure JSON"))
+            .expect("durable state remains valid JSON");
+    let after_pending = &after_state["watches"][name]["pending"];
+    let before_pending = &before_state["watches"][name]["pending"];
+    assert_eq!(
+        after_pending, before_pending,
+        "the pending firing's attempts_reserved, phase and uncertain values are unchanged"
+    );
+    assert_eq!(after_pending["attempts_reserved"], 0);
+    assert_eq!(after_pending["phase"]["phase"], "ready");
+    assert_eq!(after_pending["uncertain"], false);
 }
 
 #[test]
@@ -224,6 +340,147 @@ fn invalid_durable_record_exits_before_the_cli_binds_and_preserves_saved_bytes()
     assert!(TcpStream::connect_timeout(&address, std::time::Duration::from_millis(100)).is_err());
     drop(child);
     fs::remove_dir_all(directory).expect("remove synthetic fixture");
+}
+
+#[test]
+fn changed_action_with_pending_firing_exits_before_bind_and_preserves_bytes() {
+    let directory = temp_dir();
+    let name = "changed-action";
+    let (state_path, config_path, state_bytes) =
+        write_action_snapshot_fixture(&directory, name, "http://127.0.0.1:9/other");
+    let before_sha = hex::encode(Sha256::digest(&state_bytes));
+    let before_modified = fs::metadata(&state_path)
+        .expect("fixture metadata")
+        .modified()
+        .expect("fixture mtime");
+    let before_state: serde_json::Value =
+        serde_json::from_slice(&state_bytes).expect("fixture JSON");
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("reserve local test port");
+    let address = probe.local_addr().expect("test listener address");
+    drop(probe);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rite"))
+        .args([
+            "--config",
+            config_path.to_str().expect("config path is UTF-8"),
+            "--listen",
+            &address.to_string(),
+        ])
+        .env("RITE_GITHUB_WEBHOOK_SECRET", "synthetic-test-secret")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start isolated Rite process");
+    let mut stderr_pipe = child.stderr.take().expect("capture startup diagnostics");
+    let mut child = ChildGuard(child);
+
+    let mut exit_status = None;
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    while Instant::now() < deadline {
+        if let Some(status) = child.0.try_wait().expect("inspect pre-bind failure") {
+            exit_status = Some(status);
+            break;
+        }
+        std::thread::yield_now();
+    }
+    let status = exit_status.expect("changed action fails before any serving loop");
+    assert!(!status.success(), "changed action exits nonzero");
+
+    let mut stderr = String::new();
+    stderr_pipe
+        .read_to_string(&mut stderr)
+        .expect("read startup diagnostics");
+    assert!(
+        stderr.contains("pending watch action does not match its saved action identity"),
+        "the ActionSnapshotMismatch class is named in the failure: {stderr}"
+    );
+    assert!(
+        !stderr.contains("watch state is unavailable or invalid"),
+        "the failure is the action-identity mismatch, not generic invalid state: {stderr}"
+    );
+
+    assert_durable_state_unchanged(
+        &state_path,
+        name,
+        &state_bytes,
+        &before_sha,
+        before_modified,
+        &before_state,
+    );
+
+    assert!(
+        TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err(),
+        "the failed startup never accepts a connection on its listen address"
+    );
+
+    // The serve path opens the advisory lock file before validating durable
+    // state, so a zero-byte inode may remain. It must not remain locked; the
+    // failed process has released it before exit.
+    let lock_path = state_path.with_extension("json.lock");
+    if lock_path.exists() {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open the remaining lock inode");
+        lock.try_lock()
+            .expect("failed startup must not leave the writer lock held");
+        lock.unlock().expect("release the probe lock");
+    }
+
+    drop(child);
+    fs::remove_dir_all(directory).expect("remove synthetic fixture");
+}
+
+#[test]
+fn unchanged_action_with_pending_firing_starts_and_serves() {
+    let directory = temp_dir();
+    let name = "unchanged-action";
+    let (_, config_path, _) = write_action_snapshot_fixture(&directory, name, SAVED_ACTION_URL);
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("reserve local test port");
+    let address = probe.local_addr().expect("test listener address");
+    drop(probe);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_rite"))
+        .args([
+            "--config",
+            config_path.to_str().expect("config path is UTF-8"),
+            "--listen",
+            &address.to_string(),
+        ])
+        .env("RITE_GITHUB_WEBHOOK_SECRET", "synthetic-test-secret")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start unchanged-action control process");
+    let mut child = ChildGuard(child);
+
+    let mut ready = false;
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    while Instant::now() < deadline {
+        if let Some(status) = child.0.try_wait().expect("inspect control process") {
+            panic!("unchanged action exited before serving: {status}");
+        }
+        if exchange(
+            address,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .is_ok_and(|response| response.contains("200 OK"))
+        {
+            ready = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        ready,
+        "the same configuration starts and serves when its action is unchanged"
+    );
+
+    drop(child);
+    let _ = fs::remove_dir_all(&directory);
 }
 
 fn exchange(address: SocketAddr, request: &str) -> std::io::Result<String> {
