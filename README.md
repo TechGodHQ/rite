@@ -44,6 +44,7 @@ Endpoints:
 - `GET /sources` — configured source adapters
 - `POST /event/github` — authenticated GitHub webhook ingress using `X-Hub-Signature-256`
 - `POST /event/uptime_kuma` — authenticated Uptime Kuma webhook ingress using base64 `Signature` HMAC-SHA256
+- `POST /mcp` — stateless MCP Streamable HTTP endpoint serving the generated read tools (`list_sources`, `list_handlers`, `get_handler`) on the same listener
 
 ### Process status
 
@@ -70,10 +71,17 @@ cargo run -p rite-cli -- get-handler github-pr-opened --config rite.example.toml
 ```
 
 `rite serve --config rite.toml --github-webhook-secret "$RITE_GITHUB_WEBHOOK_SECRET"` explicitly
-starts the server; omitting the subcommand remains equivalent for compatibility. The generated
-`generated/mcp.json` declares the same read operations for MCP hosts over the existing HTTP
-endpoints: `GET /sources`, `GET /handlers`, and `GET /handlers/{handler_id}`. No separate server
-surface is needed.
+starts the server; omitting the subcommand remains equivalent for compatibility.
+
+The same running server exposes an MCP Streamable HTTP endpoint at `POST /mcp` on the shared
+listener. It serves the committed `generated/mcp.json` manifest through the `hydra-mcp-http`
+runtime with server name `rite`: `tools/list` returns exactly `list_sources`, `list_handlers`, and
+`get_handler`, and `tools/call` dispatches through the same `execute_operation` implementation as
+the HTTP and CLI surfaces. Requests must be JSON-RPC 2.0 POSTs with `Content-Type:
+application/json`, `Accept: application/json, text/event-stream`, `MCP-Protocol-Version:
+2026-07-28`, and the matching `Mcp-Method` (plus `Mcp-Name` for tool calls); any request that
+presents an `Origin` header is rejected. `/status` remains HTTP-only and is deliberately not an
+MCP tool. No separate MCP process, listener, or credential is required.
 
 When enabled, the Iris source subscribes to `GET /v1/events` in the background. Set
 `sources.iris.api_token` (or `RITE_IRIS_API_TOKEN` in Docker) when Iris requires bearer

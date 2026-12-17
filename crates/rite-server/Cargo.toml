@@ -9,6 +9,7 @@ async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 fs2.workspace = true
+hydra-mcp-http = { git = "https://github.com/TechGodHQ/hydra.git", tag = "v0.4.0" }
 reqwest.workspace = true
 rite-core = { path = "../rite-core" }
 rite-sources = { path = "../rite-sources" }
