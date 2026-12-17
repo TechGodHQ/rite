@@ -17,6 +17,7 @@ pub fn rite_generate_config() -> GenerateConfig {
         sse_binding_prefix: "super::".to_string(),
         http_raw_dispatch_fn: "crate::dispatch::execute_raw_operation_http".to_string(),
         generator_name: "hydra (rite)".to_string(),
+        ..GenerateConfig::default()
     }
 }
 

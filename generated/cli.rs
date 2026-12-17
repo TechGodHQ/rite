@@ -45,4 +45,3 @@ pub struct GetHandlerArgs {
     /// Handler ID to fetch.
     pub handler_id: String,
 }
-

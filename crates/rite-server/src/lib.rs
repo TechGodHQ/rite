@@ -1,6 +1,7 @@
 //! HTTP service for Rite.
 
 pub mod dispatch;
+pub mod mcp;
 mod watch_runtime;
 use watch_runtime::{ActionDispatchGate, ActionDispatchPermit, WatchService};
 
@@ -172,19 +173,28 @@ impl Drop for WatchSupervisorGuard {
 /// [`dispatch::execute_operation_http`], and the `receive_event` webhook
 /// (`POST /event/{source}`) is a `raw_request` operation dispatching
 /// through [`dispatch::execute_raw_operation_http`] so HMAC verification
-/// sees the exact wire bytes and headers.
+/// sees the exact wire bytes and headers. The generated read tools are also
+/// served over MCP Streamable HTTP at `/mcp` through the `hydra-mcp-http`
+/// runtime; REST and MCP share one listener, one process, and the same
+/// watch-runtime admission layer.
 pub fn app(state: AppState) -> Router {
     if !state.metrics.watch_runtime_is_supervised() {
         return Router::new().fallback(watch_runtime_unavailable);
     }
+    // The MCP runtime is stateless, so it is constructed before `with_state`
+    // consumes Rite's state; merging it onto the stateless router lets the
+    // shared admission layer wrap both REST and MCP routes.
+    let metrics = Arc::clone(&state.metrics);
+    let mcp = mcp::mcp_http_router(state.clone());
     Router::new()
         .route("/health", get(health))
         .merge(dispatch::generated::generated_router())
+        .with_state(state)
+        .merge(mcp)
         .layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&state.metrics),
+            metrics,
             enforce_watch_runtime,
         ))
-        .with_state(state)
 }
 
 async fn enforce_watch_runtime(
