@@ -89,8 +89,7 @@ enabled = true
     }
 
     async fn restart(mut self, binary: &Path) -> Self {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("port probe binds");
@@ -128,6 +127,11 @@ enabled = true
         }
     }
 
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     async fn ingest(&self, binary: &Path, batch: &str) {
         let output = tokio::task::spawn_blocking({
             let binary = binary.to_path_buf();
@@ -163,8 +167,7 @@ enabled = true
 
 impl Drop for IrisServer {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
     }
 }
 
@@ -450,7 +453,7 @@ async fn pinned_real_iris_replay_contract_and_receipt_runtime() {
     let invalid_body: Value = invalid.json().await.expect("invalid cursor JSON");
     assert_eq!(invalid_body["error"], "invalid_replay_cursor");
 
-    let restarted = server.restart(&binary).await;
+    let mut restarted = server.restart(&binary).await;
     let expired = http
         .get(format!("{}/v1/events", restarted.base_url))
         .query(&[("cursor", cursor.as_str())])
@@ -565,5 +568,6 @@ action = {{ type = "http_post", url = "{action_url}" }}
         receipts.checkpoint().is_some(),
         "live delivery persisted a replay cursor"
     );
+    restarted.stop();
     std::fs::remove_dir_all(directory).expect("real Iris temp directory removed");
 }
