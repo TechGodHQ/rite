@@ -847,7 +847,7 @@ mod tests {
         let lf = b": heartbeat\n\n";
         let frame = IrisSource::parse_frame(lf).expect("frame parses");
         assert!(frame.event.is_none());
-        assert!(frame.data.is_empty());
+        assert_eq!(frame.data, "");
         assert!(frame.id.is_none());
 
         let control =
