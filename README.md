@@ -108,6 +108,50 @@ while Iris is unavailable. Iris messages become `source = "iris"` events. `event
 contains `provider`, `source_id`, `sender`, `kind`, `iris_metadata`, and the complete original
 Iris message under `message` for future matching needs.
 
+### Durable Iris receipts
+
+Durable notification mode is an explicit opt-in local state boundary:
+
+```toml
+[sources.iris]
+enabled = true
+base_url = "http://iris.internal:9876"
+api_token = "..."
+
+[sources.iris.receipt_state]
+path = "/var/lib/rite/iris-receipts.json"
+max_receipts = 4096
+```
+
+With `receipt_state` configured, every received Iris message is committed to a versioned JSON
+state file (mode `0600`, one process lock) together with its opaque replay cursor before the
+event is acknowledged or the reconnect checkpoint may advance. The deduplication identity is the
+persisted subscription identity (`iris:<normalized base_url>`) plus the stable Iris message ID,
+so replayed frames and recovery sweeps never dispatch a second action for the same message.
+`max_receipts` is the bounded retention and deduplication horizon: only terminally handled
+records are pruned, oldest first, and pending receipts are never discarded.
+
+On first start Rite records a retained-history baseline through Iris's generated `/v2` reader
+without dispatching historical messages, so enabling durable mode on an existing inbox does not
+replay old work. A rejected or expired replay cursor (`400 invalid_replay_cursor`, `409
+replay_cursor_expired`) and an `inbox_live_buffer_overflow` control record are persisted as
+visible degraded states (logged and recorded in the state file, never a silent future-only
+reset). Recovery reconnects without the stale cursor, reconciles missing inbound messages from
+Iris-managed retained history, and clears the degraded record. Retained coverage declared
+`partial` with reason `source_limited` is the declared boundary of Iris-managed ingest storage;
+any other non-complete coverage fails closed with the reason recorded as the unresolved gap.
+
+Corrupt, unsupported-schema, group-readable, or subscription-mismatched state fails startup.
+The explicit reset procedure is: stop Rite, move or delete the state file (and its `.lock`
+sibling), then restart; Rite then records a fresh baseline. Pending receipts are replayed to
+action planning at startup. Because generic durable action execution is a separate slice, a
+crash after a successful send but before the receipt is marked handled can repeat that send
+once (at-least-once); failed dispatches keep the receipt pending for restart replay. The state
+file can contain pending message bodies, so treat it as private. The initial retained-history
+baseline must fit within `max_receipts`; otherwise startup fails closed with a visible
+`retained_history_reconciliation_failed` degraded record.
+
+
 ## Self-hosting with Docker
 
 Published images are available from GitHub Container Registry after a release tag:

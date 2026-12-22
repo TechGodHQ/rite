@@ -2,6 +2,7 @@
 
 pub mod dispatch;
 pub mod mcp;
+pub mod receipts;
 mod watch_read;
 mod watch_runtime;
 use watch_runtime::{ActionDispatchGate, ActionDispatchPermit, WatchService};
@@ -17,12 +18,17 @@ use std::{
 };
 
 use axum::{Router, routing::get};
+use receipts::{CommitOutcome, ReceiptStore, ReceiptStoreConfig};
 use rite_core::watch::MIN_WATCH_WINDOW_SECS;
 use rite_core::{
     ACTION_VALIDATION_ERROR_PREFIX, EventSource, MATCH_VALIDATION_ERROR_PREFIX, RiteAction,
     RiteEvent, RiteHandler, RiteWatch,
 };
-use rite_sources::{github::GitHubSource, iris::IrisSource, uptime_kuma::UptimeKumaSource};
+use rite_sources::{
+    github::GitHubSource,
+    iris::{IrisControl, IrisSource, IrisStreamItem, RetainedCoverage},
+    uptime_kuma::UptimeKumaSource,
+};
 use serde::Deserialize;
 
 /// Severity emitted while checking a loaded configuration before the server starts.
@@ -89,6 +95,23 @@ pub struct IrisConfig {
     pub base_url: String,
     #[serde(default)]
     pub api_token: Option<String>,
+    /// Explicit opt-in durable receipt/checkpoint state.
+    #[serde(default)]
+    pub receipt_state: Option<IrisReceiptStateConfig>,
+}
+
+/// Durable Iris receipt state configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct IrisReceiptStateConfig {
+    /// Versioned state file path, relative to the process working directory when not absolute.
+    pub path: PathBuf,
+    /// Maximum retained receipt records; also the deduplication horizon.
+    #[serde(default = "default_max_receipts")]
+    pub max_receipts: usize,
+}
+
+fn default_max_receipts() -> usize {
+    receipts::DEFAULT_MAX_RECEIPTS
 }
 
 /// Shared HTTP application state.
@@ -99,6 +122,10 @@ pub struct AppState {
     pub sources: Arc<BTreeMap<String, Arc<dyn EventSource>>>,
     pub client: reqwest::Client,
     pub iris: Option<IrisSource>,
+    /// Durable Iris receipt configuration, when opted in.
+    pub iris_receipt_config: Option<ReceiptStoreConfig>,
+    /// Opened durable Iris receipt store, when serving with durable mode.
+    pub iris_receipts: Option<Arc<ReceiptStore>>,
     pub metrics: Arc<Metrics>,
 }
 
@@ -297,7 +324,7 @@ pub fn validate(config: &RiteConfig) -> Vec<Diagnostic> {
             Some(_) => {}
         }
     }
-
+    validate_iris_receipt_config(config.sources.iris.as_ref(), &mut diagnostics);
     if let Some(kuma) = &config.sources.uptime_kuma
         && kuma.enabled
         && kuma.secret.trim().is_empty()
@@ -330,6 +357,33 @@ pub fn validate(config: &RiteConfig) -> Vec<Diagnostic> {
     .collect::<std::collections::BTreeSet<_>>();
     diagnostics.extend(validate_watch_config(config, &enabled_sources));
     diagnostics
+}
+
+fn validate_iris_receipt_config(iris: Option<&IrisConfig>, diagnostics: &mut Vec<Diagnostic>) {
+    let Some(receipt_state) = iris.and_then(|iris| iris.receipt_state.as_ref()) else {
+        return;
+    };
+    if receipt_state.path.as_os_str().is_empty() || receipt_state.path.file_name().is_none() {
+        diagnostics.push(Diagnostic {
+            level: DiagnosticLevel::Error,
+            message: "Iris receipt_state.path must name a state file".into(),
+        });
+    }
+    if receipt_state.max_receipts < receipts::MIN_MAX_RECEIPTS {
+        diagnostics.push(Diagnostic {
+            level: DiagnosticLevel::Error,
+            message: format!(
+                "Iris receipt_state.max_receipts must be at least {}",
+                receipts::MIN_MAX_RECEIPTS
+            ),
+        });
+    }
+    if !iris.is_some_and(|iris| iris.enabled) {
+        diagnostics.push(Diagnostic {
+            level: DiagnosticLevel::Error,
+            message: "Iris receipt_state requires an enabled iris source".into(),
+        });
+    }
 }
 
 fn validate_handler_config(
@@ -531,12 +585,16 @@ pub fn configured_state(secret: &str, config: RiteConfig) -> rite_core::Result<A
         .watch_state
         .as_ref()
         .map(|watch_state| watch_state.path.clone());
-    let iris = config
-        .sources
-        .iris
-        .filter(|config| config.enabled)
-        .map(|config| IrisSource::new_with_token(config.base_url, config.api_token.as_deref()))
+    let iris_config = config.sources.iris.as_ref().filter(|iris| iris.enabled);
+    let iris = iris_config
+        .map(|iris| IrisSource::new_with_token(&iris.base_url, iris.api_token.as_deref()))
         .transpose()?;
+    let iris_receipt_config = iris_config
+        .and_then(|iris| iris.receipt_state.as_ref())
+        .map(|state| ReceiptStoreConfig {
+            path: state.path.clone(),
+            max_receipts: state.max_receipts,
+        });
     let mut sources: BTreeMap<String, Arc<dyn EventSource>> = BTreeMap::new();
     sources.insert("github".into(), Arc::new(GitHubSource::new(secret)?));
     if let Some(kuma) = config.sources.uptime_kuma.filter(|config| config.enabled) {
@@ -550,6 +608,8 @@ pub fn configured_state(secret: &str, config: RiteConfig) -> rite_core::Result<A
         sources: Arc::new(sources),
         client: reqwest::Client::new(),
         iris,
+        iris_receipt_config,
+        iris_receipts: None,
         metrics: Arc::new(metrics),
     })
 }
@@ -573,8 +633,29 @@ pub fn initialize_watch_service(state: &mut AppState) -> Result<(), String> {
     Ok(())
 }
 
+/// Initialize serving-only durable Iris receipt state before opening the
+/// listener. Read-only generated CLI operations call `configured_state` but
+/// never this function, so reading configuration cannot create, lock or alter
+/// durable subscription state.
+pub fn initialize_iris_receipts(state: &mut AppState) -> Result<(), String> {
+    let Some(config) = state.iris_receipt_config.clone() else {
+        return Ok(());
+    };
+    let iris = state
+        .iris
+        .as_ref()
+        .ok_or("Iris receipt_state requires an enabled iris source")?;
+    let store = ReceiptStore::open(&config, &iris.subscription_identity())
+        .map_err(|error| format!("Iris receipt state is unavailable: {error}"))?;
+    state.iris_receipts = Some(Arc::new(store));
+    Ok(())
+}
+
 /// Serve HTTP while supervising the coordinator as a process-critical task.
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> Result<(), String> {
+    if state.iris_receipt_config.is_some() && state.iris_receipts.is_none() {
+        return Err("durable Iris receipts require an initialized receipt store".to_owned());
+    }
     if !state.metrics.watch_configs.is_empty() && state.metrics.watch_service.get().is_none() {
         return Err("configured watches require an initialized watch coordinator".to_owned());
     }
@@ -664,6 +745,10 @@ pub fn start_iris_subscription(state: &AppState) {
         tracing::error!("configured watches require serve() to supervise Iris subscription");
         return;
     }
+    if state.iris_receipt_config.is_some() && state.iris_receipts.is_none() {
+        tracing::error!("durable Iris receipts require an initialized receipt store");
+        return;
+    }
     drop(start_iris_subscription_tasks(state));
 }
 
@@ -679,6 +764,9 @@ fn start_iris_subscription_tasks(state: &AppState) -> Vec<tokio::task::JoinHandl
     let client = state.client.clone();
     let metrics = Arc::clone(&state.metrics);
     let watch_service = state.metrics.watch_service.get().cloned();
+    if let Some(receipts) = state.iris_receipts.clone() {
+        return start_durable_iris_tasks(iris, receipts, handlers, client, metrics, watch_service);
+    }
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
     let (action_sender, action_receiver) = tokio::sync::mpsc::channel(64);
     let action_metrics = Arc::clone(&metrics);
@@ -787,6 +875,559 @@ fn spawn_iris_action_task(
             }
         }
     })
+}
+
+struct IrisWorkItem {
+    event: RiteEvent,
+    receipt_id: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum ReconcileMode {
+    Baseline,
+    Recover,
+}
+
+struct RetainedSnapshotData {
+    generation: u64,
+    messages: Vec<serde_json::Value>,
+}
+
+fn start_durable_iris_tasks(
+    iris: IrisSource,
+    receipts: Arc<ReceiptStore>,
+    handlers: Arc<Vec<RiteHandler>>,
+    client: reqwest::Client,
+    metrics: Arc<Metrics>,
+    watch_service: Option<Arc<WatchService>>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let (stream_sender, stream_receiver) = tokio::sync::mpsc::channel::<IrisStreamItem>(64);
+    let (work_sender, work_receiver) = tokio::sync::mpsc::channel::<IrisWorkItem>(64);
+    let (resume_sender, resume_receiver) = tokio::sync::watch::channel(receipts.checkpoint());
+    let source_iris = iris.clone();
+    let source_task = tokio::spawn(source_iris.subscribe_durable(stream_sender, resume_receiver));
+    let ingress_task = spawn_durable_iris_ingress(
+        iris,
+        Arc::clone(&receipts),
+        Arc::clone(&metrics),
+        watch_service.clone(),
+        work_sender.clone(),
+        stream_receiver,
+        resume_sender,
+    );
+    let action_task = spawn_durable_iris_action(
+        Arc::clone(&metrics),
+        handlers,
+        client,
+        Arc::clone(&receipts),
+        work_receiver,
+    );
+    let replay_task = spawn_pending_receipt_replay(receipts, metrics, watch_service, work_sender);
+    vec![source_task, ingress_task, action_task, replay_task]
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+fn spawn_durable_iris_ingress(
+    iris: IrisSource,
+    receipts: Arc<ReceiptStore>,
+    metrics: Arc<Metrics>,
+    watch_service: Option<Arc<WatchService>>,
+    work_sender: tokio::sync::mpsc::Sender<IrisWorkItem>,
+    mut stream_receiver: tokio::sync::mpsc::Receiver<IrisStreamItem>,
+    resume: tokio::sync::watch::Sender<Option<String>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(item) = stream_receiver.recv().await {
+            if !metrics.watch_runtime_is_supervised() {
+                break;
+            }
+            match item {
+                IrisStreamItem::Control(IrisControl::Degraded { reason }) => {
+                    tracing::warn!(%reason, "Iris subscription entered a degraded state");
+                    if let Err(error) = receipts.mark_degraded(&reason, None) {
+                        tracing::error!(%error, "cannot persist Iris degraded state");
+                    }
+                }
+                IrisStreamItem::Control(IrisControl::BufferOverflow) => {
+                    tracing::error!(
+                        "Iris live buffer overflowed; durable work is retained for reconciliation"
+                    );
+                    if let Err(error) = receipts.mark_degraded("inbox_live_buffer_overflow", None) {
+                        tracing::error!(%error, "cannot persist Iris degraded state");
+                    }
+                }
+                IrisStreamItem::Control(IrisControl::Ready {
+                    registration_generation,
+                }) => {
+                    let baseline = !receipts.is_baseline_complete();
+                    let recovery = receipts.degraded().is_some();
+                    if !baseline && !recovery {
+                        continue;
+                    }
+                    let mode = if baseline {
+                        ReconcileMode::Baseline
+                    } else {
+                        ReconcileMode::Recover
+                    };
+                    match reconcile_retained(
+                        &iris,
+                        &receipts,
+                        &metrics,
+                        watch_service.as_ref(),
+                        &work_sender,
+                        mode,
+                        registration_generation,
+                    )
+                    .await
+                    {
+                        Ok(generation) => {
+                            let cleared = if baseline {
+                                receipts.clear_degraded(None)
+                            } else {
+                                receipts.clear_degraded(Some(generation))
+                            };
+                            if let Err(error) = cleared {
+                                tracing::error!(%error, "cannot persist Iris recovery cursor");
+                            }
+                            tracing::info!(
+                                generation,
+                                mode = if baseline { "baseline" } else { "recovery" },
+                                "Iris retained-history reconciliation completed"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, "Iris retained-history reconciliation failed");
+                            if let Err(store_error) = receipts.mark_degraded(
+                                "retained_history_reconciliation_failed",
+                                Some(&error),
+                            ) {
+                                tracing::error!(%store_error, "cannot persist Iris degraded state");
+                            }
+                        }
+                    }
+                }
+                IrisStreamItem::Delivery(delivery) => {
+                    if is_outbound_delivery(&delivery.event) {
+                        continue;
+                    }
+                    let thread_id = delivery_thread_id(&delivery.event);
+                    match receipts.commit_message(
+                        &delivery.message_id,
+                        thread_id.as_deref(),
+                        delivery.cursor.as_deref(),
+                        &delivery.event,
+                    ) {
+                        Ok(CommitOutcome::Accepted) => {
+                            if let Some(cursor) = &delivery.cursor {
+                                resume.send_replace(Some(cursor.clone()));
+                            }
+                            metrics.events_received.fetch_add(1, Ordering::Relaxed);
+                            if let Err(error) = dispatch_durable_event(
+                                &delivery.event,
+                                watch_service.as_ref(),
+                                &work_sender,
+                                Some(delivery.message_id),
+                            )
+                            .await
+                            {
+                                tracing::error!(%error, "Iris event dispatch failed");
+                                break;
+                            }
+                        }
+                        Ok(CommitOutcome::Duplicate) => {
+                            if let Some(cursor) = &delivery.cursor {
+                                resume.send_replace(Some(cursor.clone()));
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                %error,
+                                "durable Iris receipt commit failed; checkpoint not advanced"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_pending_receipt_replay(
+    receipts: Arc<ReceiptStore>,
+    metrics: Arc<Metrics>,
+    watch_service: Option<Arc<WatchService>>,
+    work_sender: tokio::sync::mpsc::Sender<IrisWorkItem>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let pending = receipts.pending();
+        if pending.is_empty() {
+            return;
+        }
+        tracing::info!(
+            count = pending.len(),
+            "replaying pending Iris receipts from durable state"
+        );
+        for receipt in pending {
+            if !metrics.watch_runtime_is_supervised() {
+                return;
+            }
+            metrics.events_received.fetch_add(1, Ordering::Relaxed);
+            match dispatch_durable_event(
+                &receipt.event,
+                watch_service.as_ref(),
+                &work_sender,
+                Some(receipt.message_id),
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(error) => {
+                    tracing::error!(%error, "pending Iris receipt replay stopped");
+                    return;
+                }
+            }
+        }
+    })
+}
+
+async fn dispatch_durable_event(
+    event: &RiteEvent,
+    watch_service: Option<&Arc<WatchService>>,
+    work_sender: &tokio::sync::mpsc::Sender<IrisWorkItem>,
+    receipt_id: Option<String>,
+) -> Result<(), String> {
+    if let Some(watches) = watch_service
+        && watches.observe(event).is_err()
+    {
+        return Err("watch observation failed".to_owned());
+    }
+    work_sender
+        .send(IrisWorkItem {
+            event: event.clone(),
+            receipt_id,
+        })
+        .await
+        .map_err(|_| "Iris action receiver stopped".to_owned())
+}
+
+fn spawn_durable_iris_action(
+    action_metrics: Arc<Metrics>,
+    handlers: Arc<Vec<RiteHandler>>,
+    client: reqwest::Client,
+    receipts: Arc<ReceiptStore>,
+    mut action_receiver: tokio::sync::mpsc::Receiver<IrisWorkItem>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(item) = action_receiver.recv().await {
+            if !action_metrics.watch_runtime_is_supervised() {
+                break;
+            }
+            let IrisWorkItem { event, receipt_id } = item;
+            tracing::info!(source = %event.source, event_type = %event.event_type, action = ?event.action, "Iris event received");
+            let matched = handlers
+                .iter()
+                .filter(|handler| handler.matches(&event))
+                .collect::<Vec<_>>();
+            let matched_count = matched.len();
+            if matched_count > 0 {
+                action_metrics
+                    .events_matched
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let mut all_succeeded = true;
+            for handler in matched {
+                if !action_metrics.watch_runtime_is_supervised() {
+                    break;
+                }
+                tracing::info!(handler = %handler.name, "Iris event matched handler");
+                let RiteAction::HttpPost {
+                    url,
+                    headers,
+                    body_template,
+                    body_json,
+                } = &handler.action;
+                match http_post_request(
+                    &client,
+                    url,
+                    headers,
+                    body_template.as_deref(),
+                    body_json.as_ref(),
+                    &event,
+                ) {
+                    Ok(request) => {
+                        let Some(_permit) = action_metrics.authorize_action_dispatch() else {
+                            all_succeeded = false;
+                            break;
+                        };
+                        match request.send().await {
+                            Ok(response) if response.status().is_success() => {
+                                action_metrics
+                                    .actions_succeeded
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::info!(handler = %handler.name, "Iris event action completed");
+                            }
+                            Ok(response) => {
+                                action_metrics
+                                    .actions_failed
+                                    .fetch_add(1, Ordering::Relaxed);
+                                all_succeeded = false;
+                                tracing::warn!(handler = %handler.name, status = %response.status(), "Iris event action returned failure status");
+                            }
+                            Err(_error) => {
+                                action_metrics
+                                    .actions_failed
+                                    .fetch_add(1, Ordering::Relaxed);
+                                all_succeeded = false;
+                                tracing::warn!(handler = %handler.name, "Iris event action request failed");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        action_metrics
+                            .actions_failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        all_succeeded = false;
+                        tracing::warn!(handler = %handler.name, error = %error, "Iris event action request could not be built");
+                    }
+                }
+            }
+            let Some(receipt_id) = receipt_id else {
+                continue;
+            };
+            if !all_succeeded {
+                tracing::warn!(
+                    receipt = %receipt_id,
+                    "Iris action dispatch failed; receipt remains pending for restart replay"
+                );
+                continue;
+            }
+            let outcome = if matched_count == 0 {
+                "no_match"
+            } else {
+                "dispatched"
+            };
+            if let Err(error) = receipts.mark_handled(&receipt_id, outcome) {
+                tracing::warn!(%error, receipt = %receipt_id, "cannot persist handled Iris receipt");
+            }
+        }
+    })
+}
+
+async fn reconcile_retained(
+    iris: &IrisSource,
+    receipts: &ReceiptStore,
+    metrics: &Metrics,
+    watch_service: Option<&Arc<WatchService>>,
+    work_sender: &tokio::sync::mpsc::Sender<IrisWorkItem>,
+    mode: ReconcileMode,
+    required_generation: u64,
+) -> Result<u64, String> {
+    let snapshot =
+        open_retained_snapshot(iris, receipts.max_receipts(), required_generation).await?;
+    match mode {
+        ReconcileMode::Baseline => {
+            let mut records = Vec::new();
+            for message in &snapshot.messages {
+                let (Some(message_id), thread_id) = retained_message_identity(message) else {
+                    continue;
+                };
+                records.push(receipts::BaselineRecord {
+                    message_id: message_id.to_owned(),
+                    thread_id,
+                });
+            }
+            receipts
+                .commit_baseline(&records, snapshot.generation)
+                .map_err(|error| format!("baseline receipt commit failed: {error}"))?;
+            tracing::info!(
+                count = records.len(),
+                generation = snapshot.generation,
+                "recorded Iris retained-history baseline"
+            );
+        }
+        ReconcileMode::Recover => {
+            let mut messages = snapshot.messages;
+            messages.sort_by(|left, right| {
+                let left_key = (
+                    left.get("timestamp").and_then(serde_json::Value::as_str),
+                    left.get("id").and_then(serde_json::Value::as_str),
+                );
+                let right_key = (
+                    right.get("timestamp").and_then(serde_json::Value::as_str),
+                    right.get("id").and_then(serde_json::Value::as_str),
+                );
+                left_key.cmp(&right_key)
+            });
+            let mut dispatched = 0_usize;
+            for message in messages {
+                let (Some(message_id), thread_id) = retained_message_identity(&message) else {
+                    continue;
+                };
+                if receipts.has_receipt(message_id) {
+                    continue;
+                }
+                let event = IrisSource::parse_message(&message.to_string())
+                    .map_err(|error| format!("retained message parse failed: {error}"))?;
+                match receipts.commit_message(message_id, thread_id.as_deref(), None, &event) {
+                    Ok(CommitOutcome::Accepted) => {
+                        metrics.events_received.fetch_add(1, Ordering::Relaxed);
+                        dispatch_durable_event(
+                            &event,
+                            watch_service,
+                            work_sender,
+                            Some(message_id.to_owned()),
+                        )
+                        .await?;
+                        dispatched += 1;
+                    }
+                    Ok(CommitOutcome::Duplicate) => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "receipt commit during reconciliation failed: {error}"
+                        ));
+                    }
+                }
+            }
+            tracing::info!(
+                count = dispatched,
+                generation = snapshot.generation,
+                "recovered Iris retained history"
+            );
+        }
+    }
+    Ok(snapshot.generation)
+}
+
+async fn open_retained_snapshot(
+    iris: &IrisSource,
+    max_messages: usize,
+    required_generation: u64,
+) -> Result<RetainedSnapshotData, String> {
+    let mut last_error = String::new();
+    for _attempt in 0..3 {
+        match collect_retained_snapshot(iris, max_messages).await {
+            Ok(snapshot) if snapshot.generation >= required_generation => return Ok(snapshot),
+            Ok(snapshot) => {
+                last_error = format!(
+                    "retained snapshot generation {} is behind the ready generation {required_generation}",
+                    snapshot.generation
+                );
+            }
+            Err(error) => last_error = error,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err(last_error)
+}
+
+async fn collect_retained_snapshot(
+    iris: &IrisSource,
+    max_messages: usize,
+) -> Result<RetainedSnapshotData, String> {
+    let mut generation = None;
+    let mut thread_cursor = None;
+    let mut threads = Vec::new();
+    loop {
+        let page = iris
+            .retained_threads_page(200, thread_cursor.as_deref())
+            .await
+            .map_err(|error| format!("retained thread page failed: {error}"))?;
+        ensure_recoverable_coverage(&page.coverage)?;
+        generation.get_or_insert(page.snapshot.commit_generation);
+        for item in &page.items {
+            if let Some(id) = item.get("id").and_then(serde_json::Value::as_str) {
+                threads.push(id.to_owned());
+            }
+        }
+        match page.next_cursor {
+            Some(cursor) => thread_cursor = Some(cursor),
+            None => break,
+        }
+    }
+    let Some(generation) = generation else {
+        return Err("retained history returned no thread pages".to_owned());
+    };
+    let mut messages = Vec::new();
+    for thread_id in threads {
+        let mut cursor = None;
+        loop {
+            let page = iris
+                .retained_messages_page(&thread_id, 200, cursor.as_deref())
+                .await
+                .map_err(|error| format!("retained message page failed: {error}"))?;
+            ensure_recoverable_coverage(&page.coverage)?;
+            for item in page.items {
+                if item
+                    .get("is_outbound")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                messages.push(item);
+                if messages.len() > max_messages {
+                    return Err("retained history exceeds the configured max_receipts".to_owned());
+                }
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+    }
+    Ok(RetainedSnapshotData {
+        generation,
+        messages,
+    })
+}
+
+fn ensure_recoverable_coverage(page: &RetainedCoverage) -> Result<(), String> {
+    if page.is_complete() {
+        return Ok(());
+    }
+    // `partial` with `source_limited` is the declared boundary of Iris-managed
+    // ingest storage, not a gap in the committed ingest stream this consumer
+    // reconciles. Every other non-complete declaration fails closed.
+    if page.status == "partial" && page.reason.as_deref() == Some("source_limited") {
+        return Ok(());
+    }
+    let reason = page.reason.as_deref().unwrap_or("no reason reported");
+    Err(format!(
+        "retained history coverage is {}: {reason}",
+        page.status
+    ))
+}
+
+fn retained_message_identity(message: &serde_json::Value) -> (Option<&str>, Option<String>) {
+    let message_id = message
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty());
+    let thread_id = message
+        .get("thread_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    (message_id, thread_id)
+}
+
+fn delivery_thread_id(event: &RiteEvent) -> Option<String> {
+    event
+        .metadata
+        .get("message")
+        .and_then(|message| message.get("thread_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn is_outbound_delivery(event: &RiteEvent) -> bool {
+    event
+        .metadata
+        .get("message")
+        .and_then(|message| message.get("is_outbound"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

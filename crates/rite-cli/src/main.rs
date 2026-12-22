@@ -2,8 +2,8 @@ use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
 use clap::{Parser, Subcommand};
 use rite_server::{
-    DiagnosticLevel, configured_state, dispatch::OperationInput, initialize_watch_service,
-    load_config, serve, startup_summary, validate,
+    DiagnosticLevel, configured_state, dispatch::OperationInput, initialize_iris_receipts,
+    initialize_watch_service, load_config, serve, startup_summary, validate,
 };
 
 mod generated {
@@ -134,6 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let mut state = configured_state(&secret, config.clone())?;
     initialize_watch_service(&mut state).map_err(std::io::Error::other)?;
+    initialize_iris_receipts(&mut state).map_err(std::io::Error::other)?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!("{}", startup_summary(&config));
     serve(listener, state)
