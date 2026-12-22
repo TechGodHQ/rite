@@ -238,9 +238,7 @@ fn retained_page(items: &[Value], generation: u64, next: Option<&str>) -> Value 
 }
 
 fn handler_config(base_url: &str, action_url: &str, token: Option<&str>) -> String {
-    let token_line = token
-        .map(|token| format!("api_token = \"{token}\"\n"))
-        .unwrap_or_default();
+    let token_line = token.map_or_else(String::new, |token| format!("api_token = \"{token}\"\n"));
     format!(
         r#"[sources.iris]
 enabled = true
