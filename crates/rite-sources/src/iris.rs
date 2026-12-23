@@ -8,13 +8,91 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use rite_core::{Result, RiteError, RiteEvent, Severity, SourceMetadata};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const METADATA: SourceMetadata = SourceMetadata {
     id: "iris",
     name: "Iris",
     capabilities: &["sse", "reconnect", "message-subscription"],
 };
+
+/// One normalized durable-mode delivery with its opaque replay cursor.
+#[derive(Debug, Clone)]
+pub struct IrisDelivery {
+    /// Normalized Rite event.
+    pub event: RiteEvent,
+    /// Stable Iris message identity used for receipt deduplication.
+    pub message_id: String,
+    /// Opaque SSE `id:` cursor accompanying the frame, when present.
+    pub cursor: Option<String>,
+}
+
+/// Control records carried on the Iris subscription stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrisControl {
+    /// Buffered-live handoff point carrying Iris's durable commit generation.
+    Ready {
+        /// Durable commit generation the consumer snapshot must reach.
+        registration_generation: u64,
+    },
+    /// Terminal live-queue overflow record; durable work must be retained.
+    BufferOverflow,
+    /// The persisted cursor was rejected; a visible degraded state is required.
+    Degraded {
+        /// Stable machine-readable reason.
+        reason: String,
+    },
+}
+
+/// Ordered durable-mode stream item.
+#[derive(Debug, Clone)]
+pub enum IrisStreamItem {
+    /// One received message with its cursor.
+    Delivery(IrisDelivery),
+    /// One control record.
+    Control(IrisControl),
+}
+
+/// One immutable retained-history page from Iris's generated `/v2` surface.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RetainedPage {
+    /// Ordered normalized values from the snapshot.
+    #[serde(default)]
+    pub items: Vec<Value>,
+    /// Opaque durable cursor for the next page, when more items exist.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// Immutable snapshot identity.
+    pub snapshot: RetainedSnapshot,
+    /// Honest scope coverage for this page.
+    pub coverage: RetainedCoverage,
+}
+
+/// Snapshot identity attached to a retained page.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RetainedSnapshot {
+    /// Durable commit generation represented by the snapshot.
+    #[serde(default)]
+    pub commit_generation: u64,
+}
+
+/// Coverage declaration attached to a retained page.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RetainedCoverage {
+    /// `complete`, `partial` or `not_acquired`.
+    pub status: String,
+    /// Bounded machine-readable reason when coverage is not complete.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl RetainedCoverage {
+    /// Whether the page represents complete coverage of the declared scope.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.status == "complete"
+    }
+}
 
 /// A long-lived subscription to Iris's normalized message stream.
 #[derive(Debug, Clone)]
@@ -151,9 +229,9 @@ impl IrisSource {
             while let Some((end, delimiter_len)) = Self::frame_end(&buffer) {
                 let frame = buffer[..end].to_vec();
                 buffer.drain(..end + delimiter_len);
-                let (event, data) = Self::parse_frame(&frame)?;
-                if event.as_deref() == Some("message") && !data.is_empty() {
-                    let rite_event = Self::parse_message(&data)?;
+                let frame = Self::parse_frame(&frame)?;
+                if frame.event.as_deref() == Some("message") && !frame.data.is_empty() {
+                    let rite_event = Self::parse_message(&frame.data)?;
                     sender
                         .send(rite_event)
                         .await
@@ -164,39 +242,298 @@ impl IrisSource {
         Ok(())
     }
 
-    fn frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
-        buffer
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .map(|end| (end, 4))
-            .or_else(|| {
-                buffer
-                    .windows(2)
-                    .position(|window| window == b"\n\n")
-                    .map(|end| (end, 2))
-            })
+    /// Stable subscription identity persisted with durable receipts.
+    #[must_use]
+    pub fn subscription_identity(&self) -> String {
+        format!("iris:{}", self.base_url)
     }
 
-    fn parse_frame(frame: &[u8]) -> Result<(Option<String>, String)> {
+    /// Reads one retained-thread page from Iris's durable `/v2` history.
+    pub async fn retained_threads_page(
+        &self,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<RetainedPage> {
+        self.retained_page("/v2/threads", limit, cursor).await
+    }
+
+    /// Reads one retained-message page for an exact thread.
+    pub async fn retained_messages_page(
+        &self,
+        thread_id: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<RetainedPage> {
+        if !thread_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        {
+            return Err(RiteError::Parse(
+                "retained thread identity contains invalid path characters".into(),
+            ));
+        }
+        self.retained_page(&format!("/v2/messages/{thread_id}"), limit, cursor)
+            .await
+    }
+
+    async fn retained_page(
+        &self,
+        path: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<RetainedPage> {
+        let mut query = vec![("limit", limit.to_string())];
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor.to_owned()));
+        }
+        let response = self
+            .client
+            .get(format!("{}{path}", self.base_url))
+            .query(&query)
+            .send()
+            .await
+            .map_err(|error| {
+                RiteError::Action(format!("Iris retained-history request failed: {error}"))
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(RiteError::Action(format!(
+                "Iris retained-history request returned {status}"
+            )));
+        }
+        response.json::<RetainedPage>().await.map_err(|error| {
+            RiteError::Parse(format!("invalid Iris retained-history page: {error}"))
+        })
+    }
+
+    /// Runs the durable subscription loop until the task is cancelled.
+    ///
+    /// The resume cursor is read before every connection attempt, so the
+    /// source can never reconnect past a receipt that the consumer has not
+    /// durably committed. A cursor rejected by Iris becomes a visible
+    /// [`IrisControl::Degraded`] record followed by a fresh subscription;
+    /// recovery is the consumer's responsibility.
+    pub async fn subscribe_durable(
+        self,
+        sender: mpsc::Sender<IrisStreamItem>,
+        resume: watch::Receiver<Option<String>>,
+    ) {
+        let mut delay = Duration::from_secs(1);
+        let mut force_fresh = false;
+        loop {
+            let cursor = if force_fresh {
+                None
+            } else {
+                resume.borrow().clone()
+            };
+            force_fresh = false;
+            match self
+                .consume_stream_durable(&sender, cursor.as_deref())
+                .await
+            {
+                Ok(()) => tracing::warn!("Iris durable SSE stream ended; reconnecting"),
+                Err(DurableStreamError::CursorRejected(reason)) => {
+                    tracing::warn!(%reason, "Iris rejected the persisted replay cursor");
+                    if sender
+                        .send(IrisStreamItem::Control(IrisControl::Degraded { reason }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    force_fresh = true;
+                }
+                Err(DurableStreamError::Transport(error)) => {
+                    tracing::warn!(%error, "Iris durable SSE connection failed; reconnecting");
+                }
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_mins(1));
+        }
+    }
+
+    async fn consume_stream_durable(
+        &self,
+        sender: &mpsc::Sender<IrisStreamItem>,
+        cursor: Option<&str>,
+    ) -> std::result::Result<(), DurableStreamError> {
+        let mut request = self.client.get(format!("{}/v1/events", self.base_url));
+        if let Some(cursor) = cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| DurableStreamError::Transport(error.to_string()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::CONFLICT {
+            let body = response.text().await.unwrap_or_default();
+            let reason = Self::cursor_rejection_reason(status.as_u16(), &body);
+            return Err(DurableStreamError::CursorRejected(reason));
+        }
+        if !status.is_success() {
+            return Err(DurableStreamError::Transport(format!(
+                "Iris SSE returned {status}"
+            )));
+        }
+        let mut stream = response.bytes_stream();
+        let mut buffer = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| DurableStreamError::Transport(error.to_string()))?;
+            buffer.extend_from_slice(&chunk);
+            while let Some((end, delimiter_len)) = Self::frame_end(&buffer) {
+                let frame = buffer[..end].to_vec();
+                buffer.drain(..end + delimiter_len);
+                let frame = Self::parse_frame(&frame)
+                    .map_err(|error| DurableStreamError::Transport(error.to_string()))?;
+                let Some(event) = frame.event.as_deref() else {
+                    continue;
+                };
+                match event {
+                    "message" if !frame.data.is_empty() => {
+                        let (message_id, event) = Self::parse_delivery(&frame.data)
+                            .map_err(|error| DurableStreamError::Transport(error.to_string()))?;
+                        sender
+                            .send(IrisStreamItem::Delivery(IrisDelivery {
+                                event,
+                                message_id,
+                                cursor: frame.id,
+                            }))
+                            .await
+                            .map_err(|_| {
+                                DurableStreamError::Transport(
+                                    "Iris durable receiver stopped".into(),
+                                )
+                            })?;
+                    }
+                    "control" => {
+                        if let Some(control) = Self::parse_control(&frame.data) {
+                            sender
+                                .send(IrisStreamItem::Control(control))
+                                .await
+                                .map_err(|_| {
+                                    DurableStreamError::Transport(
+                                        "Iris durable receiver stopped".into(),
+                                    )
+                                })?;
+                        }
+                    }
+                    "error" => {
+                        tracing::warn!(data = %frame.data, "Iris stream reported a provider error");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_delivery(data: &str) -> Result<(String, RiteEvent)> {
+        let value: Value = serde_json::from_str(data)
+            .map_err(|error| RiteError::Parse(format!("invalid Iris message JSON: {error}")))?;
+        let message_id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| RiteError::Parse("Iris message frame has no stable id".into()))?
+            .to_owned();
+        let event = Self::parse_message(data)?;
+        Ok((message_id, event))
+    }
+
+    fn parse_control(data: &str) -> Option<IrisControl> {
+        #[derive(Deserialize)]
+        struct Control {
+            kind: String,
+            #[serde(default)]
+            registration_generation: Option<u64>,
+        }
+        let control: Control = serde_json::from_str(data).ok()?;
+        match control.kind.as_str() {
+            "ready" => Some(IrisControl::Ready {
+                registration_generation: control.registration_generation.unwrap_or_default(),
+            }),
+            "inbox_live_buffer_overflow" => Some(IrisControl::BufferOverflow),
+            other => {
+                tracing::warn!(kind = %other, "ignoring unknown Iris control record");
+                None
+            }
+        }
+    }
+
+    fn cursor_rejection_reason(status: u16, body: &str) -> String {
+        #[derive(Deserialize)]
+        struct ErrorBody {
+            error: String,
+            #[serde(default)]
+            oldest_cursor: Option<String>,
+        }
+        match serde_json::from_str::<ErrorBody>(body) {
+            Ok(body) => match body.oldest_cursor {
+                Some(oldest) => format!("{} (oldest_cursor={oldest})", body.error),
+                None => body.error,
+            },
+            Err(_) => format!("Iris SSE rejected the replay cursor with HTTP {status}"),
+        }
+    }
+
+    fn frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
+        let crlf = buffer
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|end| (end, 4));
+        let lf = buffer
+            .windows(2)
+            .position(|window| window == b"\n\n")
+            .map(|end| (end, 2));
+        let cr = buffer
+            .windows(2)
+            .position(|window| window == b"\r\r")
+            .map(|end| (end, 2));
+        [crlf, lf, cr]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(end, _)| *end)
+    }
+
+    fn parse_frame(frame: &[u8]) -> Result<SseFrame> {
         let frame = std::str::from_utf8(frame).map_err(|error| {
             RiteError::Parse(format!("invalid UTF-8 in Iris SSE frame: {error}"))
         })?;
+        let normalized = frame.replace("\r\n", "\n").replace('\r', "\n");
         let mut event = None;
+        let mut id = None;
         let mut data = Vec::new();
-        for line in frame.lines() {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let Some((field, value)) = line.split_once(':') else {
+        for line in normalized.split('\n') {
+            if line.is_empty() || line.starts_with(':') {
                 continue;
-            };
+            }
+            let (field, value) = line.split_once(':').unwrap_or((line, ""));
             let value = value.strip_prefix(' ').unwrap_or(value);
             match field {
                 "event" => event = Some(value.to_owned()),
                 "data" => data.push(value),
+                "id" if !value.contains('\0') => id = Some(value.to_owned()),
                 _ => {}
             }
         }
-        Ok((event, data.join("\n")))
+        Ok(SseFrame {
+            event,
+            data: data.join("\n"),
+            id,
+        })
     }
+}
+
+struct SseFrame {
+    event: Option<String>,
+    data: String,
+    id: Option<String>,
+}
+
+enum DurableStreamError {
+    Transport(String),
+    CursorRejected(String),
 }
 
 #[cfg(test)]
@@ -497,5 +834,47 @@ mod tests {
                 assert!(authorization.starts_with("authorization: Bearer "));
             }
         }
+    }
+
+    #[test]
+    fn parses_crlf_lf_heartbeats_and_frame_ids() {
+        let crlf = b"event: message\r\nid: inc.42\r\ndata: {\"a\":1}\r\n\r\n";
+        let frame = IrisSource::parse_frame(crlf).expect("frame parses");
+        assert_eq!(frame.event.as_deref(), Some("message"));
+        assert_eq!(frame.data, "{\"a\":1}");
+        assert_eq!(frame.id.as_deref(), Some("inc.42"));
+
+        let lf = b": heartbeat\n\n";
+        let frame = IrisSource::parse_frame(lf).expect("frame parses");
+        assert!(frame.event.is_none());
+        assert_eq!(frame.data, "");
+        assert!(frame.id.is_none());
+
+        let control =
+            b"event: control\ndata: {\"kind\":\"ready\",\"registration_generation\":7}\n\n";
+        let frame = IrisSource::parse_frame(control).expect("frame parses");
+        assert_eq!(frame.event.as_deref(), Some("control"));
+        assert_eq!(
+            frame.data,
+            "{\"kind\":\"ready\",\"registration_generation\":7}"
+        );
+        assert!(frame.id.is_none());
+
+        let cr = b"event: message\rid: inc.9\rdata: split\r\r";
+        let frame = IrisSource::parse_frame(cr).expect("frame parses");
+        assert_eq!(frame.event.as_deref(), Some("message"));
+        assert_eq!(frame.data, "split");
+        assert_eq!(frame.id.as_deref(), Some("inc.9"));
+    }
+
+    #[test]
+    fn cursor_rejections_report_the_public_contract_shape() {
+        let reason = IrisSource::cursor_rejection_reason(
+            409,
+            r#"{"error":"replay_cursor_expired","oldest_cursor":"inc.10"}"#,
+        );
+        assert_eq!(reason, "replay_cursor_expired (oldest_cursor=inc.10)");
+        let reason = IrisSource::cursor_rejection_reason(400, "not json");
+        assert_eq!(reason, "Iris SSE rejected the replay cursor with HTTP 400");
     }
 }
