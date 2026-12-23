@@ -735,6 +735,568 @@ async fn changed_handler_configuration_blocks_pending_replay_until_explicit_reso
     std::fs::remove_dir_all(directory).expect("synthetic directory removed");
 }
 
+#[allow(clippy::too_many_arguments)]
+fn durable_handler_config(
+    base_url: &str,
+    first_url: &str,
+    second_url: &str,
+    state_path: &Path,
+    timeout_ms: u64,
+    max_attempts: u32,
+    base_backoff_ms: u64,
+    max_backoff_ms: u64,
+) -> String {
+    format!(
+        r#"[sources.iris]
+enabled = true
+base_url = "{base_url}"
+
+[sources.iris.receipt_state]
+path = "{state}"
+max_receipts = 512
+delivery_timeout_ms = {timeout_ms}
+delivery_max_attempts = {max_attempts}
+delivery_base_backoff_ms = {base_backoff_ms}
+delivery_max_backoff_ms = {max_backoff_ms}
+
+[[rites]]
+name = "flaky"
+source = "iris"
+match = {{ event_type = "text" }}
+action = {{ type = "http_post", url = "{first_url}" }}
+
+[[rites]]
+name = "ok"
+source = "iris"
+match = {{ event_type = "text" }}
+action = {{ type = "http_post", url = "{second_url}" }}
+"#,
+        state = state_path.to_string_lossy()
+    )
+}
+
+struct CountingAction {
+    url: String,
+    requests: Arc<AtomicU64>,
+    arrived: mpsc::UnboundedReceiver<()>,
+}
+
+async fn counting_action(status: u16, delay_before_response: Duration) -> CountingAction {
+    let requests = Arc::new(AtomicU64::new(0));
+    let (sender, arrived) = mpsc::unbounded_channel();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("counting action listener binds");
+    let address = listener.local_addr().expect("counting action address");
+    let counter = Arc::clone(&requests);
+    let app = Router::new().route(
+        "/action",
+        post(move || {
+            let counter = Arc::clone(&counter);
+            let sender = sender.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = sender.send(());
+                if !delay_before_response.is_zero() {
+                    sleep(delay_before_response).await;
+                }
+                (
+                    axum::http::StatusCode::from_u16(status).expect("synthetic status"),
+                    "synthetic",
+                )
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    CountingAction {
+        url: format!("http://{address}/action"),
+        requests,
+        arrived,
+    }
+}
+
+fn reserve_closed_address() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve address");
+    let address = listener.local_addr().expect("reserved address");
+    drop(listener);
+    address
+}
+
+#[tokio::test]
+async fn connect_failure_retries_only_the_failed_handler() {
+    let directory = temporary_directory();
+    let state_path = directory.join("receipts.json");
+    let fake = FakeIris::start(
+        vec![
+            FakeResponse::sse(&[
+                &ready_frame(1),
+                &message_frame(
+                    "inc.40",
+                    &message(
+                        "00000000-0000-0000-0000-0000000000f1",
+                        "retry me",
+                        "2026-12-22T00:00:01Z",
+                    ),
+                ),
+            ]),
+            FakeResponse::sse(&[&ready_frame(2)]),
+        ],
+        vec![FakeResponse::json(&retained_page(&[], 1, None))],
+        Vec::new(),
+    )
+    .await;
+    let ok = counting_action(200, Duration::ZERO).await;
+    let closed = reserve_closed_address();
+    let config_text = durable_handler_config(
+        &fake.url(),
+        &format!("http://{closed}/action"),
+        &ok.url,
+        &state_path,
+        2_000,
+        3,
+        150,
+        600,
+    );
+    let parsed = rite_server::load_config(&config_text).expect("synthetic config parses");
+    let mut state = configured_state("synthetic-webhook-secret", parsed).expect("state builds");
+    initialize_iris_receipts(&mut state).expect("receipt state initializes");
+    let receipts = state.iris_receipts.clone().expect("receipt store");
+    start_iris_subscription(&state);
+
+    // `flaky` sorts before `ok`, so the ok acknowledgement proves the closed
+    // destination was already attempted and a safe retry is scheduled.
+    let mut ok_arrivals = ok.arrived;
+    timeout(Duration::from_secs(10), ok_arrivals.recv())
+        .await
+        .expect("accepted sibling action arrives")
+        .expect("accepted sibling request");
+
+    let retried = Arc::new(AtomicU64::new(0));
+    let retry_counter = Arc::clone(&retried);
+    let listener = TcpListener::bind(closed)
+        .await
+        .expect("retry listener binds the reserved address");
+    let app = Router::new().route(
+        "/action",
+        post(move || {
+            let counter = Arc::clone(&retry_counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                "ok"
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while retried.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        retried.load(Ordering::SeqCst),
+        1,
+        "safe retry reaches the receiver"
+    );
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        ok.requests.load(Ordering::SeqCst),
+        1,
+        "the accepted sibling must never re-run"
+    );
+    let health = receipts.delivery_health();
+    assert_eq!(health.accepted, 2);
+    assert_eq!(health.retry_wait, 0);
+    assert_eq!(health.pending_receipts, 0);
+    std::fs::remove_dir_all(directory).expect("synthetic directory removed");
+}
+
+#[tokio::test]
+async fn timeout_after_receiver_acceptance_is_uncertain_and_never_retried() {
+    let directory = temporary_directory();
+    let state_path = directory.join("receipts.json");
+    let fake = FakeIris::start(
+        vec![
+            FakeResponse::sse(&[
+                &ready_frame(1),
+                &message_frame(
+                    "inc.41",
+                    &message(
+                        "00000000-0000-0000-0000-0000000000f2",
+                        "ambiguous",
+                        "2026-12-22T00:00:01Z",
+                    ),
+                ),
+            ]),
+            FakeResponse::sse(&[&ready_frame(2)]),
+        ],
+        vec![FakeResponse::json(&retained_page(&[], 1, None))],
+        Vec::new(),
+    )
+    .await;
+    let slow = counting_action(200, Duration::from_millis(800)).await;
+    let unused = counting_action(200, Duration::ZERO).await;
+    let config_text = durable_handler_config(
+        &fake.url(),
+        &slow.url,
+        &unused.url,
+        &state_path,
+        200,
+        3,
+        50,
+        200,
+    );
+    let parsed = rite_server::load_config(&config_text).expect("synthetic config parses");
+    let mut state = configured_state("synthetic-webhook-secret", parsed).expect("state builds");
+    initialize_iris_receipts(&mut state).expect("receipt state initializes");
+    let receipts = state.iris_receipts.clone().expect("receipt store");
+    start_iris_subscription(&state);
+
+    let mut arrived = slow.arrived;
+    timeout(Duration::from_secs(10), arrived.recv())
+        .await
+        .expect("receiver accepted the request")
+        .expect("receiver arrival");
+    sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        slow.requests.load(Ordering::SeqCst),
+        1,
+        "an ambiguous timeout must never be retried automatically"
+    );
+    let records = receipts.delivery_records("00000000-0000-0000-0000-0000000000f2");
+    assert!(records.iter().any(|record| record.handler_name == "flaky"
+        && record.state == rite_server::receipts::DeliveryState::Uncertain
+        && record.last_error_class.as_deref() == Some("timeout_after_dispatch")));
+    let health = receipts.delivery_health();
+    assert_eq!(health.uncertain, 1);
+    assert_eq!(health.accepted, 1);
+    assert_eq!(health.pending_receipts, 0);
+    std::fs::remove_dir_all(directory).expect("synthetic directory removed");
+}
+
+#[tokio::test]
+async fn exhausted_safe_retries_become_visible_terminal_deliveries() {
+    let directory = temporary_directory();
+    let state_path = directory.join("receipts.json");
+    let fake = FakeIris::start(
+        vec![
+            FakeResponse::sse(&[
+                &ready_frame(1),
+                &message_frame(
+                    "inc.42",
+                    &message(
+                        "00000000-0000-0000-0000-0000000000f3",
+                        "exhaust me",
+                        "2026-12-22T00:00:01Z",
+                    ),
+                ),
+            ]),
+            FakeResponse::sse(&[&ready_frame(2)]),
+        ],
+        vec![FakeResponse::json(&retained_page(&[], 1, None))],
+        Vec::new(),
+    )
+    .await;
+    let ok = counting_action(200, Duration::ZERO).await;
+    let closed = reserve_closed_address();
+    let config_text = durable_handler_config(
+        &fake.url(),
+        &format!("http://{closed}/action"),
+        &ok.url,
+        &state_path,
+        500,
+        2,
+        50,
+        100,
+    );
+    let parsed = rite_server::load_config(&config_text).expect("synthetic config parses");
+    let mut state = configured_state("synthetic-webhook-secret", parsed).expect("state builds");
+    initialize_iris_receipts(&mut state).expect("receipt state initializes");
+    let receipts = state.iris_receipts.clone().expect("receipt store");
+    start_iris_subscription(&state);
+
+    sleep(Duration::from_millis(700)).await;
+    let records = receipts.delivery_records("00000000-0000-0000-0000-0000000000f3");
+    let flaky = records
+        .iter()
+        .find(|record| record.handler_name == "flaky")
+        .expect("flaky delivery record");
+    assert_eq!(flaky.state, rite_server::receipts::DeliveryState::Terminal);
+    assert_eq!(flaky.attempts, 2);
+    assert_eq!(flaky.terminal_reason.as_deref(), Some("attempts_exhausted"));
+    assert_eq!(flaky.last_error_class.as_deref(), Some("connect_failed"));
+    let health = receipts.delivery_health();
+    assert_eq!(health.terminal, 1);
+    assert_eq!(health.accepted, 1);
+    assert_eq!(health.pending_receipts, 0);
+    std::fs::remove_dir_all(directory).expect("synthetic directory removed");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn restart_retries_due_safe_delivery_and_skips_accepted_sibling() {
+    let directory = temporary_directory();
+    let state_path = directory.join("receipts.json");
+    let fake = FakeIris::start(
+        vec![FakeResponse::sse(&[&ready_frame(1)])],
+        vec![FakeResponse::json(&retained_page(&[], 1, None))],
+        Vec::new(),
+    )
+    .await;
+    let ok = counting_action(200, Duration::ZERO).await;
+    let retry = counting_action(200, Duration::ZERO).await;
+    let config_text = durable_handler_config(
+        &fake.url(),
+        &retry.url,
+        &ok.url,
+        &state_path,
+        2_000,
+        3,
+        100,
+        500,
+    );
+    let parsed = rite_server::load_config(&config_text).expect("synthetic config parses");
+    let mut state = configured_state("synthetic-webhook-secret", parsed).expect("state builds");
+    initialize_iris_receipts(&mut state).expect("receipt state initializes");
+    let receipts = state.iris_receipts.clone().expect("receipt store");
+    let pending_event: rite_core::RiteEvent = serde_json::from_value(json!({
+        "source": "iris",
+        "event_type": "text",
+        "action": null,
+        "timestamp": "2026-12-22T00:00:00Z",
+        "severity": "info",
+        "title": "Restart",
+        "body": "restart work",
+        "metadata": { "message": { "id": "00000000-0000-0000-0000-0000000000f4" } }
+    }))
+    .expect("pending event parses");
+    let plan = handler_plan(state.handlers.as_slice(), &pending_event).expect("handler plan");
+    receipts
+        .commit_message(
+            "00000000-0000-0000-0000-0000000000f4",
+            None,
+            Some("inc.43"),
+            &pending_event,
+            &plan,
+        )
+        .expect("pending receipt commits");
+    let deliveries = receipts
+        .plan_deliveries("00000000-0000-0000-0000-0000000000f4")
+        .expect("deliveries plan");
+    for delivery in deliveries {
+        let attempt = receipts
+            .begin_delivery_attempt(
+                "00000000-0000-0000-0000-0000000000f4",
+                &delivery.delivery_id,
+            )
+            .expect("attempt")
+            .expect("attempt starts");
+        if delivery.handler_name == "ok" {
+            receipts
+                .record_delivery_accepted(
+                    "00000000-0000-0000-0000-0000000000f4",
+                    &delivery.delivery_id,
+                    attempt,
+                    200,
+                )
+                .expect("accepted sibling");
+        } else {
+            receipts
+                .record_delivery_retry(
+                    "00000000-0000-0000-0000-0000000000f4",
+                    &delivery.delivery_id,
+                    attempt,
+                    rite_server::receipts::now_millis() - 1,
+                    "connect_failed",
+                )
+                .expect("due retry");
+        }
+    }
+    drop(receipts);
+    drop(state);
+
+    let parsed = rite_server::load_config(&config_text).expect("synthetic config parses");
+    let mut restarted =
+        configured_state("synthetic-webhook-secret", parsed).expect("state rebuilds");
+    initialize_iris_receipts(&mut restarted).expect("receipt state reopens");
+    let receipts = restarted.iris_receipts.clone().expect("receipt store");
+    start_iris_subscription(&restarted);
+
+    let mut arrived = retry.arrived;
+    timeout(Duration::from_secs(10), arrived.recv())
+        .await
+        .expect("due retry arrives after restart")
+        .expect("retry request");
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(retry.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ok.requests.load(Ordering::SeqCst),
+        0,
+        "the accepted sibling is never re-sent after restart"
+    );
+    let health = receipts.delivery_health();
+    assert_eq!(health.accepted, 2);
+    assert_eq!(health.pending_receipts, 0);
+    std::fs::remove_dir_all(directory).expect("synthetic directory removed");
+}
+
+#[tokio::test]
+async fn interrupted_attempt_after_crash_is_uncertain_and_not_resent() {
+    let directory = temporary_directory();
+    let state_path = directory.join("receipts.json");
+    let fake = FakeIris::start(
+        vec![FakeResponse::sse(&[&ready_frame(1)])],
+        vec![FakeResponse::json(&retained_page(&[], 1, None))],
+        Vec::new(),
+    )
+    .await;
+    let action = counting_action(200, Duration::ZERO).await;
+    let config_text = durable_handler_config(
+        &fake.url(),
+        &action.url,
+        &action.url,
+        &state_path,
+        2_000,
+        3,
+        100,
+        500,
+    );
+    let parsed = rite_server::load_config(&config_text).expect("synthetic config parses");
+    let mut state = configured_state("synthetic-webhook-secret", parsed).expect("state builds");
+    initialize_iris_receipts(&mut state).expect("receipt state initializes");
+    let receipts = state.iris_receipts.clone().expect("receipt store");
+    let pending_event: rite_core::RiteEvent = serde_json::from_value(json!({
+        "source": "iris",
+        "event_type": "text",
+        "action": null,
+        "timestamp": "2026-12-22T00:00:00Z",
+        "severity": "info",
+        "title": "Crash",
+        "body": "crash work",
+        "metadata": { "message": { "id": "00000000-0000-0000-0000-0000000000f5" } }
+    }))
+    .expect("pending event parses");
+    let plan = handler_plan(state.handlers.as_slice(), &pending_event).expect("handler plan");
+    receipts
+        .commit_message(
+            "00000000-0000-0000-0000-0000000000f5",
+            None,
+            Some("inc.44"),
+            &pending_event,
+            &plan,
+        )
+        .expect("pending receipt commits");
+    let deliveries = receipts
+        .plan_deliveries("00000000-0000-0000-0000-0000000000f5")
+        .expect("deliveries plan");
+    for (index, delivery) in deliveries.iter().enumerate() {
+        let attempt = receipts
+            .begin_delivery_attempt(
+                "00000000-0000-0000-0000-0000000000f5",
+                &delivery.delivery_id,
+            )
+            .expect("attempt")
+            .expect("attempt starts");
+        if index == 0 {
+            // Simulated crash leaves this attempt in `attempting`.
+            continue;
+        }
+        receipts
+            .record_delivery_accepted(
+                "00000000-0000-0000-0000-0000000000f5",
+                &delivery.delivery_id,
+                attempt,
+                200,
+            )
+            .expect("sibling accepted");
+    }
+    drop(receipts);
+    drop(state);
+
+    let parsed = rite_server::load_config(&config_text).expect("synthetic config parses");
+    let mut restarted =
+        configured_state("synthetic-webhook-secret", parsed).expect("state rebuilds");
+    initialize_iris_receipts(&mut restarted).expect("receipt state reopens");
+    let receipts = restarted.iris_receipts.clone().expect("receipt store");
+    start_iris_subscription(&restarted);
+
+    sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        action.requests.load(Ordering::SeqCst),
+        0,
+        "an interrupted attempt is never automatically re-sent"
+    );
+    let records = receipts.delivery_records("00000000-0000-0000-0000-0000000000f5");
+    assert_eq!(
+        records[0].state,
+        rite_server::receipts::DeliveryState::Uncertain
+    );
+    assert_eq!(
+        records[0].last_error_class.as_deref(),
+        Some("interrupted_before_outcome")
+    );
+    let health = receipts.delivery_health();
+    assert_eq!(health.uncertain, 1);
+    assert_eq!(health.pending_receipts, 0);
+    std::fs::remove_dir_all(directory).expect("synthetic directory removed");
+}
+
+#[tokio::test]
+async fn duplicate_live_event_does_not_duplicate_delivery_attempts() {
+    let directory = temporary_directory();
+    let state_path = directory.join("receipts.json");
+    let payload = message(
+        "00000000-0000-0000-0000-0000000000f6",
+        "once",
+        "2026-12-22T00:00:01Z",
+    );
+    let fake = FakeIris::start(
+        vec![
+            FakeResponse::sse(&[&ready_frame(1), &message_frame("inc.45", &payload)]),
+            FakeResponse::sse(&[&ready_frame(2), &message_frame("inc.46", &payload)]),
+            FakeResponse::sse(&[&ready_frame(3)]),
+        ],
+        vec![FakeResponse::json(&retained_page(&[], 1, None))],
+        Vec::new(),
+    )
+    .await;
+    let action = counting_action(200, Duration::ZERO).await;
+    let config_text = durable_handler_config(
+        &fake.url(),
+        &action.url,
+        &action.url,
+        &state_path,
+        2_000,
+        3,
+        100,
+        500,
+    );
+    let parsed = rite_server::load_config(&config_text).expect("synthetic config parses");
+    let mut state = configured_state("synthetic-webhook-secret", parsed).expect("state builds");
+    initialize_iris_receipts(&mut state).expect("receipt state initializes");
+    let receipts = state.iris_receipts.clone().expect("receipt store");
+    start_iris_subscription(&state);
+
+    let mut arrived = action.arrived;
+    timeout(Duration::from_secs(10), arrived.recv())
+        .await
+        .expect("first delivery arrives")
+        .expect("first delivery");
+    sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        action.requests.load(Ordering::SeqCst),
+        2,
+        "duplicate event dedupes before any second delivery attempt"
+    );
+    let health = receipts.delivery_health();
+    assert_eq!(health.accepted, 2);
+    assert_eq!(health.pending_receipts, 0);
+    std::fs::remove_dir_all(directory).expect("synthetic directory removed");
+}
+
 #[tokio::test]
 async fn subscription_identity_change_fails_closed_until_explicit_reset() {
     let directory = temporary_directory();

@@ -153,12 +153,55 @@ Corrupt, unsupported-schema, group-readable state, a group/world-writable state 
 subscription-mismatched state fails startup.
 The explicit reset procedure is: stop Rite, move or delete the state file (and its `.lock`
 sibling), then restart; Rite then records a fresh baseline. Pending receipts are replayed against
-their pinned handler plan at startup. Because generic durable action execution is a separate slice, a
-crash after a successful send but before the receipt is marked handled can repeat that send
-once (at-least-once); failed dispatches keep the receipt pending for restart replay. The state
-file can contain pending message bodies, so treat it as private. The initial retained-history
-baseline must fit within `max_receipts`; otherwise startup fails closed with a visible
-`retained_history_reconciliation_failed` degraded record.
+their pinned handler plan at startup, and receipts whose handler deliveries are all final are
+finalized on reopen. The state file can contain pending message bodies, so treat it as private.
+The initial retained-history baseline must fit within `max_receipts`; otherwise startup fails
+closed with a visible `retained_history_reconciliation_failed` degraded record.
+
+### Durable per-handler deliveries
+
+The same opt-in receipt state carries a per-handler delivery ledger. Before any send, Rite
+persists one delivery record per planned handler, with a stable delivery ID derived from the
+subscription identity, message identity, handler name and pinned action fingerprint. The
+`attempting` state is persisted before the request leaves Rite, so a crash between a send and its
+recorded outcome can never be mistaken for a provably non-dispatched attempt. Records carry
+bounded states (`pending`, `attempting`, `accepted`, `retry_wait`, `uncertain`, `terminal`),
+attempt counts, the next permitted retry and content-free diagnostics (error class and HTTP
+status only). URLs, headers, bodies and credential values are never written into a delivery
+record.
+
+Retry is deliberately narrow. Only a connect-class failure proves the request never reached the
+receiving boundary; those attempts retry with capped exponential backoff up to
+`delivery_max_attempts`. A non-success HTTP response, a post-dispatch timeout (including a
+timeout after the receiver accepted the request), any other transport failure after dispatch,
+and an `attempting` record found at startup become `uncertain` and are never retried
+automatically: Rite cannot prove that a remote side effect did not occur, and Iris
+`send_message` declares no receiving idempotency contract. Invalid action construction and
+exhausted safe retries become `terminal`. Accepted or uncertain siblings are never re-run; each
+handler delivery is independent.
+
+Delivery policy bounds are optional under `[sources.iris.receipt_state]`:
+
+```toml
+delivery_timeout_ms = 10000      # 100..=300000; default 10000
+delivery_max_attempts = 5        # 1..=10; default 5
+delivery_base_backoff_ms = 500   # >=10; default 500
+delivery_max_backoff_ms = 60000  # >= base; default 60000
+```
+
+`GET /status` exposes read-only health under `durable_deliveries` (whether the ledger is active)
+and `deliveries` (`pending`, `attempting`, `retry_wait`, `due_retry_wait`, `accepted`,
+`uncertain`, `terminal`, `pending_receipts`). Uncertain and terminal deliveries remain visible
+there and in the state file. This slice adds no automatic and no mutating operator operation.
+The documented operator decision path is: stop Rite, inspect the content-free delivery records
+and `/status`, decide whether the original notification must be re-sent out-of-band while
+acknowledging the duplicate risk, then either restore the exact pinned handler configuration for
+an already-scheduled retry or follow the explicit reset procedure above. Rite never claims a
+delivery it cannot prove.
+
+The webhook `POST /event/{source}` path is unchanged: it executes matching handlers synchronously
+and remains non-durable. Durable delivery mode is opt-in for the Iris subscription's durable
+receipts only.
 
 
 ## Self-hosting with Docker
