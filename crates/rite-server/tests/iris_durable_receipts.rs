@@ -20,7 +20,7 @@ use std::{
 use axum::{Router, routing::post};
 use rite_server::{
     AppState, configured_state, initialize_iris_receipts,
-    receipts::{BaselineRecord, CommitOutcome, ReceiptStore, ReceiptStoreConfig},
+    receipts::{BaselineRecord, CommitOutcome, ReceiptStore, ReceiptStoreConfig, handler_plan},
     start_iris_subscription,
 };
 use serde_json::{Value, json};
@@ -523,13 +523,15 @@ async fn rejected_cursor_marks_degraded_and_recovers_retained_history() {
             body: Some("prior receipt".into()),
             metadata: std::collections::BTreeMap::new(),
         };
+        let plan = handler_plan(state.handlers.as_slice(), &event).expect("handler plan");
         assert_eq!(
             receipts
                 .commit_message(
                     "00000000-0000-0000-0000-0000000000c0",
                     None,
                     Some("old.1"),
-                    &event
+                    &event,
+                    &plan
                 )
                 .expect("seed receipt"),
             CommitOutcome::Accepted
@@ -615,12 +617,14 @@ async fn pending_receipts_replay_after_restart_and_become_handled() {
             .expect("baseline seeds");
         let event: rite_core::RiteEvent =
             serde_json::from_value(pending_event).expect("pending event parses");
+        let plan = handler_plan(state.handlers.as_slice(), &event).expect("handler plan");
         receipts
             .commit_message(
                 "00000000-0000-0000-0000-0000000000d1",
                 None,
                 Some("inc.30"),
                 &event,
+                &plan,
             )
             .expect("pending receipt commits");
         drop(receipts);
@@ -643,6 +647,90 @@ async fn pending_receipts_replay_after_restart_and_become_handled() {
         sleep(Duration::from_millis(600)).await;
         assert!(receipts.pending().is_empty(), "receipt becomes handled");
         assert_eq!(receipts.len(), 2);
+    }
+    std::fs::remove_dir_all(directory).expect("synthetic directory removed");
+}
+
+#[tokio::test]
+async fn changed_handler_configuration_blocks_pending_replay_until_explicit_resolution() {
+    let directory = temporary_directory();
+    let state_path = directory.join("receipts.json");
+    let pending_event = json!({
+        "source": "iris",
+        "event_type": "text",
+        "action": null,
+        "timestamp": "2026-12-22T00:00:00Z",
+        "severity": "info",
+        "title": "Pending",
+        "body": "pinned work",
+        "metadata": { "message": { "id": "00000000-0000-0000-0000-0000000000e1" } }
+    });
+    let fake = FakeIris::start(
+        vec![FakeResponse::sse(&[&ready_frame(1)])],
+        vec![FakeResponse::json(&retained_page(&[], 1, None))],
+        Vec::new(),
+    )
+    .await;
+    let (pinned_action_url, mut pinned_actions) = action_collector().await;
+    let (changed_action_url, mut changed_actions) = action_collector().await;
+    {
+        let config_text = handler_config(&fake.url(), &pinned_action_url, None)
+            .replace("__STATE__", &state_path.to_string_lossy());
+        let parsed = rite_server::load_config(&config_text).expect("synthetic config parses");
+        let mut state = configured_state("synthetic-webhook-secret", parsed).expect("state builds");
+        initialize_iris_receipts(&mut state).expect("receipt store initializes");
+        let receipts = state.iris_receipts.clone().expect("receipt store");
+        receipts
+            .commit_baseline(
+                &[BaselineRecord {
+                    message_id: "00000000-0000-0000-0000-0000000000e0".into(),
+                    thread_id: None,
+                }],
+                1,
+            )
+            .expect("baseline seeds");
+        let event: rite_core::RiteEvent =
+            serde_json::from_value(pending_event).expect("pending event parses");
+        let plan = handler_plan(state.handlers.as_slice(), &event).expect("handler plan");
+        receipts
+            .commit_message(
+                "00000000-0000-0000-0000-0000000000e1",
+                None,
+                Some("inc.31"),
+                &event,
+                &plan,
+            )
+            .expect("pending receipt commits");
+        drop(receipts);
+        drop(state);
+
+        let config_text = handler_config(&fake.url(), &changed_action_url, None)
+            .replace("__STATE__", &state_path.to_string_lossy());
+        let parsed = rite_server::load_config(&config_text).expect("synthetic config parses");
+        let mut restarted =
+            configured_state("synthetic-webhook-secret", parsed).expect("state builds");
+        initialize_iris_receipts(&mut restarted).expect("receipt store reopens");
+        let receipts = restarted.iris_receipts.clone().expect("receipt store");
+        start_iris_subscription(&restarted);
+
+        sleep(Duration::from_millis(1200)).await;
+        assert!(
+            pinned_actions.try_recv().is_err(),
+            "the pinned destination must not receive a replayed action"
+        );
+        assert!(
+            changed_actions.try_recv().is_err(),
+            "changed handler configuration must never receive a replayed action"
+        );
+        assert_eq!(receipts.pending().len(), 1, "receipt stays pending");
+        assert_eq!(receipts.checkpoint().as_deref(), Some("inc.31"));
+        let reason = receipts
+            .blocked_reason("00000000-0000-0000-0000-0000000000e1")
+            .expect("blocked reason persists");
+        assert!(
+            reason.contains("handler configuration changed"),
+            "visible blocked reason: {reason}"
+        );
     }
     std::fs::remove_dir_all(directory).expect("synthetic directory removed");
 }

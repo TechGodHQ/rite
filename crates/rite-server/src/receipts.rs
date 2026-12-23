@@ -22,8 +22,9 @@ use std::{
 };
 
 use fs2::FileExt;
-use rite_core::RiteEvent;
+use rite_core::{RiteEvent, RiteHandler, watch::action_fingerprint};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Schema version written by this build.
@@ -32,8 +33,133 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_RECEIPTS: usize = 4096;
 /// Smallest accepted receipt capacity; matches the Iris live replay window.
 pub const MIN_MAX_RECEIPTS: usize = 512;
+/// Explicit disposition recorded when a replayed identity creates no second receipt.
+pub const DEDUPLICATED_DISPOSITION: &str = "deduplicated_no_second_receipt";
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// One handler selected when a receipt was durably committed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedHandler {
+    /// Configured handler name.
+    pub name: String,
+    /// Stable lowercase SHA-256 identity of the selected action; credentials are never stored.
+    pub action_fingerprint: String,
+}
+
+/// Handler configuration and selected pending work pinned to one receipt.
+///
+/// The fingerprint covers the complete loaded handler configuration, while
+/// `handlers` is the exact selection made for this event at commit time. A
+/// restart with any changed handler configuration cannot replay the receipt
+/// until the operator restores the pinned configuration or performs an
+/// explicit reset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandlerPlan {
+    /// Stable fingerprint of the complete handler configuration at commit time.
+    pub config_version: String,
+    /// Selected handlers in name order; empty is a durable `no_match` decision.
+    pub handlers: Vec<PlannedHandler>,
+}
+
+/// Stable fingerprint of the loaded handler configuration.
+#[must_use]
+pub fn handler_config_version(handlers: &[RiteHandler]) -> String {
+    let mut ordered = handlers.iter().collect::<Vec<_>>();
+    ordered.sort_by(|left, right| left.name.cmp(&right.name));
+    let mut hasher = Sha256::new();
+    hasher.update(b"rite-handler-config-v1");
+    for handler in ordered {
+        let encoded = serde_json::to_vec(handler).unwrap_or_default();
+        hasher.update(
+            u64::try_from(handler.name.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        hasher.update(handler.name.as_bytes());
+        hasher.update(
+            u64::try_from(encoded.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        hasher.update(&encoded);
+    }
+    let digest = hasher.finalize();
+    let mut result = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut result, "{byte:02x}");
+    }
+    result
+}
+
+/// Builds the configuration-pinned pending-work plan for one event.
+///
+/// # Errors
+///
+/// Returns [`ReceiptError::Corrupt`] when a selected action cannot be
+/// fingerprinted, so the caller fails closed before the receipt or checkpoint
+/// is persisted.
+pub fn handler_plan(
+    handlers: &[RiteHandler],
+    event: &RiteEvent,
+) -> Result<HandlerPlan, ReceiptError> {
+    let mut selected = Vec::new();
+    for handler in handlers.iter().filter(|handler| handler.matches(event)) {
+        selected.push(PlannedHandler {
+            name: handler.name.clone(),
+            action_fingerprint: action_fingerprint(&handler.action)
+                .map_err(|_| ReceiptError::Corrupt)?,
+        });
+    }
+    selected.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(HandlerPlan {
+        config_version: handler_config_version(handlers),
+        handlers: selected,
+    })
+}
+
+/// Resolves a pinned plan against the currently loaded handlers.
+///
+/// # Errors
+///
+/// Returns a secret-free reason when the configuration fingerprint or any
+/// selected handler identity no longer matches the pinned receipt.
+pub fn resolve_planned_handlers<'a>(
+    handlers: &'a [RiteHandler],
+    plan: &HandlerPlan,
+) -> Result<Vec<&'a RiteHandler>, String> {
+    let current_version = handler_config_version(handlers);
+    if current_version != plan.config_version {
+        return Err(format!(
+            "handler configuration changed since the receipt was committed (pinned {}, current {})",
+            short_fingerprint(&plan.config_version),
+            short_fingerprint(&current_version)
+        ));
+    }
+    let mut selected = Vec::with_capacity(plan.handlers.len());
+    for pinned in &plan.handlers {
+        let handler = handlers
+            .iter()
+            .find(|handler| handler.name == pinned.name)
+            .ok_or_else(|| format!("pinned handler '{}' no longer exists", pinned.name))?;
+        let fingerprint = action_fingerprint(&handler.action).map_err(|_| {
+            format!(
+                "pinned handler '{}' action cannot be fingerprinted",
+                pinned.name
+            )
+        })?;
+        if fingerprint != pinned.action_fingerprint {
+            return Err(format!("pinned handler '{}' action changed", pinned.name));
+        }
+        selected.push(handler);
+    }
+    Ok(selected)
+}
+
+fn short_fingerprint(value: &str) -> &str {
+    value.get(..12).unwrap_or(value)
+}
 
 /// Durable receipt state configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +187,7 @@ pub enum ReceiptError {
         "Iris receipt state belongs to a different subscription; explicit operator reset is required"
     )]
     SubscriptionMismatch,
-    /// The state file is accessible by group or other users.
+    /// The state file or its parent directory is accessible by group or other users.
     #[error("Iris receipt state permissions are not restrictive")]
     InsecurePermissions,
     /// The bounded receipt capacity cannot admit another record.
@@ -91,6 +217,8 @@ pub struct PendingReceipt {
     pub message_id: String,
     /// Full normalized event retained until terminal handling.
     pub event: RiteEvent,
+    /// Handler configuration and selected work pinned at commit time.
+    pub plan: HandlerPlan,
 }
 
 /// Visible degraded subscription state.
@@ -124,9 +252,17 @@ struct ReceiptRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     event: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    handler_plan: Option<HandlerPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     handled_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duplicate_disposition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deduplicated_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +326,9 @@ impl ReceiptStore {
         let parent = parent_directory(&config.path);
         if !parent.is_dir() {
             return Err(ReceiptError::InvalidPath);
+        }
+        if fs::metadata(parent)?.permissions().mode() & 0o022 != 0 {
+            return Err(ReceiptError::InsecurePermissions);
         }
         let lock_path = lock_path(&config.path);
         let lock = OpenOptions::new()
@@ -282,27 +421,45 @@ impl ReceiptStore {
     }
 
     /// Durably records a new pending receipt and advances the checkpoint in the
-    /// same atomic replacement. A duplicate identity never creates a second
-    /// receipt; its newer cursor only advances the checkpoint.
+    /// same atomic replacement. The pinned handler plan is stored in that same
+    /// replacement, so replay never replans against changed configuration. A
+    /// duplicate identity never creates a second receipt; its explicit
+    /// `deduplicated_no_second_receipt` disposition is persisted and its newer
+    /// cursor only advances the checkpoint.
     pub fn commit_message(
         &self,
         message_id: &str,
         thread_id: Option<&str>,
         cursor: Option<&str>,
         event: &RiteEvent,
+        plan: &HandlerPlan,
     ) -> Result<CommitOutcome, ReceiptError> {
         let mut guard = self.lock();
         let now = now_millis();
         let mut next = guard.clone();
 
-        if let Some(existing) = next.receipts.get(message_id) {
-            let updated_cursor = cursor.is_some() && existing.cursor.as_deref() != cursor;
-            if updated_cursor {
-                if let Some(record) = next.receipts.get_mut(message_id) {
+        if next.receipts.contains_key(message_id) {
+            let updated_cursor = cursor.is_some()
+                && next
+                    .receipts
+                    .get(message_id)
+                    .is_some_and(|record| record.cursor.as_deref() != cursor);
+            let mut changed = updated_cursor;
+            if let Some(record) = next.receipts.get_mut(message_id) {
+                if updated_cursor {
                     record.cursor = cursor.map(str::to_owned);
                 }
+                if record.duplicate_disposition.as_deref() != Some(DEDUPLICATED_DISPOSITION) {
+                    record.duplicate_disposition = Some(DEDUPLICATED_DISPOSITION.to_owned());
+                    record.deduplicated_at_ms = Some(now);
+                    changed = true;
+                }
+            }
+            if updated_cursor {
                 next.checkpoint = cursor.map(str::to_owned);
                 next.checkpoint_at_ms = Some(now);
+            }
+            if changed {
                 persist_file(&self.path, &next)?;
                 *guard = next;
             }
@@ -323,8 +480,12 @@ impl ReceiptStore {
                 received_at_ms: now,
                 state: ReceiptStatus::Pending,
                 event: Some(event),
+                handler_plan: Some(plan.clone()),
                 handled_at_ms: None,
                 outcome: None,
+                duplicate_disposition: None,
+                deduplicated_at_ms: None,
+                blocked_reason: None,
             },
         );
         if cursor.is_some() {
@@ -365,8 +526,12 @@ impl ReceiptStore {
                     received_at_ms: now,
                     state: ReceiptStatus::Handled,
                     event: None,
+                    handler_plan: None,
                     handled_at_ms: Some(now),
                     outcome: Some("baseline".to_owned()),
+                    duplicate_disposition: None,
+                    deduplicated_at_ms: None,
+                    blocked_reason: None,
                 },
             );
             added += 1;
@@ -394,9 +559,40 @@ impl ReceiptStore {
         record.event = None;
         record.handled_at_ms = Some(now_millis());
         record.outcome = Some(outcome.to_owned());
+        record.blocked_reason = None;
         persist_file(&self.path, &next)?;
         *guard = next;
         Ok(())
+    }
+
+    /// Persists a secret-free reason that dispatch or replay of a pending
+    /// receipt was refused because the pinned handler configuration no longer
+    /// matches the running configuration. The receipt stays pending and its
+    /// checkpoint is never advanced on this path.
+    pub fn mark_blocked(&self, message_id: &str, reason: &str) -> Result<(), ReceiptError> {
+        let mut guard = self.lock();
+        let mut next = guard.clone();
+        let Some(record) = next.receipts.get_mut(message_id) else {
+            return Ok(());
+        };
+        if record.state != ReceiptStatus::Pending
+            || record.blocked_reason.as_deref() == Some(reason)
+        {
+            return Ok(());
+        }
+        record.blocked_reason = Some(reason.to_owned());
+        persist_file(&self.path, &next)?;
+        *guard = next;
+        Ok(())
+    }
+
+    /// Secret-free blocked reason for one receipt, when present.
+    #[must_use]
+    pub fn blocked_reason(&self, message_id: &str) -> Option<String> {
+        self.lock()
+            .receipts
+            .get(message_id)
+            .and_then(|record| record.blocked_reason.clone())
     }
 
     /// Records a visible degraded state; pending receipts are untouched.
@@ -453,10 +649,12 @@ impl ReceiptStore {
             .into_iter()
             .filter_map(|record| {
                 let event = record.event.as_ref()?;
+                let plan = record.handler_plan.clone()?;
                 let event = serde_json::from_value(event.clone()).ok()?;
                 Some(PendingReceipt {
                     message_id: record.message_id.clone(),
                     event,
+                    plan,
                 })
             })
             .collect()
@@ -497,6 +695,33 @@ fn validate_file(file: &ReceiptFile) -> Result<(), ReceiptError> {
         if record.state == ReceiptStatus::Handled && record.outcome.is_none() {
             return Err(ReceiptError::Corrupt);
         }
+        match &record.handler_plan {
+            Some(plan) => {
+                if plan.config_version.is_empty() || !is_lowercase_sha256(&plan.config_version) {
+                    return Err(ReceiptError::Corrupt);
+                }
+                for planned in &plan.handlers {
+                    if planned.name.is_empty() || !is_lowercase_sha256(&planned.action_fingerprint)
+                    {
+                        return Err(ReceiptError::Corrupt);
+                    }
+                }
+            }
+            None if record.state == ReceiptStatus::Pending => {
+                return Err(ReceiptError::Corrupt);
+            }
+            None => {}
+        }
+        if record
+            .duplicate_disposition
+            .as_deref()
+            .is_some_and(|disposition| disposition != DEDUPLICATED_DISPOSITION)
+        {
+            return Err(ReceiptError::Corrupt);
+        }
+        if record.blocked_reason.as_ref().is_some_and(String::is_empty) {
+            return Err(ReceiptError::Corrupt);
+        }
     }
     if file
         .degraded
@@ -506,6 +731,13 @@ fn validate_file(file: &ReceiptFile) -> Result<(), ReceiptError> {
         return Err(ReceiptError::Corrupt);
     }
     Ok(())
+}
+
+fn is_lowercase_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn persist_file(path: &Path, file: &ReceiptFile) -> Result<(), ReceiptError> {
@@ -579,6 +811,7 @@ fn now_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rite_core::RiteAction;
     use std::collections::BTreeMap;
 
     fn directory() -> PathBuf {
@@ -611,6 +844,16 @@ mod tests {
         }
     }
 
+    fn plan() -> HandlerPlan {
+        HandlerPlan {
+            config_version: "0".repeat(64),
+            handlers: vec![PlannedHandler {
+                name: "handler-a".into(),
+                action_fingerprint: "1".repeat(64),
+            }],
+        }
+    }
+
     #[test]
     fn commit_is_atomic_and_duplicate_identity_never_double_receipts() {
         let dir = directory();
@@ -618,14 +861,14 @@ mod tests {
         let store = ReceiptStore::open(&config, "iris:http://127.0.0.1:9876").expect("store opens");
         assert_eq!(
             store
-                .commit_message("m1", Some("t1"), Some("inc.1"), &event("one"))
+                .commit_message("m1", Some("t1"), Some("inc.1"), &event("one"), &plan())
                 .expect("commit"),
             CommitOutcome::Accepted
         );
         assert_eq!(store.checkpoint().as_deref(), Some("inc.1"));
         assert_eq!(
             store
-                .commit_message("m1", Some("t1"), Some("inc.9"), &event("one"))
+                .commit_message("m1", Some("t1"), Some("inc.9"), &event("one"), &plan())
                 .expect("duplicate"),
             CommitOutcome::Duplicate
         );
@@ -651,7 +894,7 @@ mod tests {
         for index in 0..MIN_MAX_RECEIPTS {
             let id = format!("m{index}");
             store
-                .commit_message(&id, None, None, &event("payload"))
+                .commit_message(&id, None, None, &event("payload"), &plan())
                 .expect("commit");
             if index % 2 == 0 {
                 store.mark_handled(&id, "dispatched").expect("handled");
@@ -659,7 +902,7 @@ mod tests {
         }
         assert_eq!(store.len(), MIN_MAX_RECEIPTS);
         store
-            .commit_message("overflow", None, None, &event("payload"))
+            .commit_message("overflow", None, None, &event("payload"), &plan())
             .expect("capacity admits after pruning one handled record");
         assert_eq!(store.len(), MIN_MAX_RECEIPTS);
         assert_eq!(store.pending().len(), MIN_MAX_RECEIPTS / 2 + 1);
@@ -676,11 +919,11 @@ mod tests {
         let store = ReceiptStore::open(&config, "iris:test").expect("store opens");
         for index in 0..MIN_MAX_RECEIPTS {
             store
-                .commit_message(&format!("p{index}"), None, None, &event("payload"))
+                .commit_message(&format!("p{index}"), None, None, &event("payload"), &plan())
                 .expect("pending commit");
         }
         assert!(matches!(
-            store.commit_message("overflow", None, None, &event("payload")),
+            store.commit_message("overflow", None, None, &event("payload"), &plan()),
             Err(ReceiptError::Capacity)
         ));
         assert_eq!(store.len(), MIN_MAX_RECEIPTS);
@@ -771,6 +1014,131 @@ mod tests {
         store.clear_degraded(Some(42)).expect("degraded clears");
         assert!(store.degraded().is_none());
         assert!(store.is_baseline_complete());
+        fs::remove_dir_all(dir).expect("synthetic directory removed");
+    }
+
+    #[test]
+    fn receipt_plan_and_duplicate_disposition_are_durable() {
+        let dir = directory();
+        let config = config(&dir);
+        let store = ReceiptStore::open(&config, "iris:test").expect("store opens");
+        let plan = plan();
+        assert_eq!(
+            store
+                .commit_message("m1", None, Some("inc.1"), &event("one"), &plan)
+                .expect("commit"),
+            CommitOutcome::Accepted
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config.path).expect("state reads"))
+                .expect("state JSON parses");
+        assert_eq!(
+            payload["receipts"]["m1"]["handler_plan"],
+            serde_json::json!({
+                "config_version": plan.config_version,
+                "handlers": [{
+                    "name": "handler-a",
+                    "action_fingerprint": plan.handlers[0].action_fingerprint,
+                }],
+            })
+        );
+        assert_eq!(
+            store
+                .commit_message("m1", None, Some("inc.1"), &event("one"), &plan)
+                .expect("duplicate"),
+            CommitOutcome::Duplicate
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config.path).expect("state reads"))
+                .expect("state JSON parses");
+        assert_eq!(
+            payload["receipts"]["m1"]["duplicate_disposition"],
+            DEDUPLICATED_DISPOSITION
+        );
+        drop(store);
+        let reopened = ReceiptStore::open(&config, "iris:test").expect("store reopens");
+        let pending = reopened.pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].plan.config_version, plan.config_version);
+        assert_eq!(pending[0].plan.handlers[0].name, "handler-a");
+        assert_eq!(reopened.blocked_reason("m1"), None);
+        fs::remove_dir_all(dir).expect("synthetic directory removed");
+    }
+
+    #[test]
+    fn group_or_world_writable_state_directory_is_rejected() {
+        for mode in [0o775, 0o777, 0o757] {
+            let dir = directory();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode))
+                .expect("insecure directory mode");
+            let config = config(&dir);
+            assert!(
+                matches!(
+                    ReceiptStore::open(&config, "iris:test"),
+                    Err(ReceiptError::InsecurePermissions)
+                ),
+                "mode {mode:o} must be rejected"
+            );
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .expect("directory mode restores");
+            fs::remove_dir_all(dir).expect("synthetic directory removed");
+        }
+    }
+
+    #[test]
+    fn pinned_handler_plan_resolves_only_the_committed_configuration() {
+        fn handler(url: &str) -> RiteHandler {
+            RiteHandler {
+                name: "h1".into(),
+                source: "iris".into(),
+                matcher: BTreeMap::new(),
+                action: RiteAction::HttpPost {
+                    url: url.parse().expect("synthetic URL"),
+                    headers: BTreeMap::new(),
+                    body_template: None,
+                    body_json: None,
+                },
+            }
+        }
+        let handlers = vec![handler("http://127.0.0.1:1/a")];
+        let plan = handler_plan(&handlers, &event("one")).expect("plan");
+        assert_eq!(plan.handlers.len(), 1);
+        assert_eq!(plan.handlers[0].name, "h1");
+        assert!(resolve_planned_handlers(&handlers, &plan).is_ok());
+
+        let changed = vec![handler("http://127.0.0.1:1/b")];
+        let error =
+            resolve_planned_handlers(&changed, &plan).expect_err("changed action must fail closed");
+        assert!(error.contains("handler configuration changed"), "{error}");
+
+        let renamed = vec![RiteHandler {
+            name: "h2".into(),
+            ..handler("http://127.0.0.1:1/a")
+        }];
+        assert!(resolve_planned_handlers(&renamed, &plan).is_err());
+    }
+
+    #[test]
+    fn blocked_reason_is_persisted_without_advancing_or_clearing_pending_work() {
+        let dir = directory();
+        let config = config(&dir);
+        let store = ReceiptStore::open(&config, "iris:test").expect("store opens");
+        store
+            .commit_message("m1", None, Some("inc.1"), &event("one"), &plan())
+            .expect("commit");
+        store
+            .mark_blocked("m1", "pinned handler 'h1' action changed")
+            .expect("blocked persists");
+        assert_eq!(store.pending().len(), 1);
+        assert_eq!(store.checkpoint().as_deref(), Some("inc.1"));
+        drop(store);
+        let reopened = ReceiptStore::open(&config, "iris:test").expect("store reopens");
+        assert_eq!(
+            reopened.blocked_reason("m1").as_deref(),
+            Some("pinned handler 'h1' action changed")
+        );
+        reopened.mark_handled("m1", "dispatched").expect("handled");
+        assert_eq!(reopened.blocked_reason("m1"), None);
         fs::remove_dir_all(dir).expect("synthetic directory removed");
     }
 }

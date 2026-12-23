@@ -18,7 +18,10 @@ use std::{
 };
 
 use axum::{Router, routing::get};
-use receipts::{CommitOutcome, ReceiptStore, ReceiptStoreConfig};
+use receipts::{
+    CommitOutcome, HandlerPlan, PendingReceipt, ReceiptStore, ReceiptStoreConfig, handler_plan,
+    resolve_planned_handlers,
+};
 use rite_core::watch::MIN_WATCH_WINDOW_SECS;
 use rite_core::{
     ACTION_VALIDATION_ERROR_PREFIX, EventSource, MATCH_VALIDATION_ERROR_PREFIX, RiteAction,
@@ -879,7 +882,8 @@ fn spawn_iris_action_task(
 
 struct IrisWorkItem {
     event: RiteEvent,
-    receipt_id: Option<String>,
+    receipt_id: String,
+    plan: HandlerPlan,
 }
 
 #[derive(Clone, Copy)]
@@ -909,6 +913,7 @@ fn start_durable_iris_tasks(
     let ingress_task = spawn_durable_iris_ingress(
         iris,
         Arc::clone(&receipts),
+        Arc::clone(&handlers),
         Arc::clone(&metrics),
         watch_service.clone(),
         work_sender.clone(),
@@ -917,12 +922,13 @@ fn start_durable_iris_tasks(
     );
     let action_task = spawn_durable_iris_action(
         Arc::clone(&metrics),
-        handlers,
+        handlers.clone(),
         client,
         Arc::clone(&receipts),
         work_receiver,
     );
-    let replay_task = spawn_pending_receipt_replay(receipts, metrics, watch_service, work_sender);
+    let replay_task =
+        spawn_pending_receipt_replay(receipts, handlers, metrics, watch_service, work_sender);
     vec![source_task, ingress_task, action_task, replay_task]
 }
 
@@ -931,6 +937,7 @@ fn start_durable_iris_tasks(
 fn spawn_durable_iris_ingress(
     iris: IrisSource,
     receipts: Arc<ReceiptStore>,
+    handlers: Arc<Vec<RiteHandler>>,
     metrics: Arc<Metrics>,
     watch_service: Option<Arc<WatchService>>,
     work_sender: tokio::sync::mpsc::Sender<IrisWorkItem>,
@@ -973,6 +980,7 @@ fn spawn_durable_iris_ingress(
                     match reconcile_retained(
                         &iris,
                         &receipts,
+                        handlers.as_slice(),
                         &metrics,
                         watch_service.as_ref(),
                         &work_sender,
@@ -1011,12 +1019,24 @@ fn spawn_durable_iris_ingress(
                     if is_outbound_delivery(&delivery.event) {
                         continue;
                     }
+                    let plan = match handler_plan(handlers.as_slice(), &delivery.event) {
+                        Ok(plan) => plan,
+                        Err(error) => {
+                            tracing::error!(
+                                %error,
+                                message_id = %delivery.message_id,
+                                "cannot pin Iris handler plan; checkpoint not advanced"
+                            );
+                            break;
+                        }
+                    };
                     let thread_id = delivery_thread_id(&delivery.event);
                     match receipts.commit_message(
                         &delivery.message_id,
                         thread_id.as_deref(),
                         delivery.cursor.as_deref(),
                         &delivery.event,
+                        &plan,
                     ) {
                         Ok(CommitOutcome::Accepted) => {
                             if let Some(cursor) = &delivery.cursor {
@@ -1027,7 +1047,8 @@ fn spawn_durable_iris_ingress(
                                 &delivery.event,
                                 watch_service.as_ref(),
                                 &work_sender,
-                                Some(delivery.message_id),
+                                delivery.message_id.clone(),
+                                plan,
                             )
                             .await
                             {
@@ -1036,6 +1057,11 @@ fn spawn_durable_iris_ingress(
                             }
                         }
                         Ok(CommitOutcome::Duplicate) => {
+                            tracing::info!(
+                                message_id = %delivery.message_id,
+                                disposition = receipts::DEDUPLICATED_DISPOSITION,
+                                "Iris replay deduplicated without a second receipt"
+                            );
                             if let Some(cursor) = &delivery.cursor {
                                 resume.send_replace(Some(cursor.clone()));
                             }
@@ -1054,8 +1080,35 @@ fn spawn_durable_iris_ingress(
     })
 }
 
+fn pinned_handlers_or_block<'a>(
+    handlers: &'a [RiteHandler],
+    receipts: &ReceiptStore,
+    receipt_id: &str,
+    plan: &HandlerPlan,
+) -> Option<Vec<&'a RiteHandler>> {
+    match resolve_planned_handlers(handlers, plan) {
+        Ok(matched) => Some(matched),
+        Err(reason) => {
+            tracing::error!(
+                receipt = %receipt_id,
+                %reason,
+                "pinned Iris handler configuration no longer matches; receipt retained"
+            );
+            if let Err(error) = receipts.mark_blocked(receipt_id, &reason) {
+                tracing::error!(
+                    %error,
+                    receipt = %receipt_id,
+                    "cannot persist blocked Iris receipt"
+                );
+            }
+            None
+        }
+    }
+}
+
 fn spawn_pending_receipt_replay(
     receipts: Arc<ReceiptStore>,
+    handlers: Arc<Vec<RiteHandler>>,
     metrics: Arc<Metrics>,
     watch_service: Option<Arc<WatchService>>,
     work_sender: tokio::sync::mpsc::Sender<IrisWorkItem>,
@@ -1073,18 +1126,29 @@ fn spawn_pending_receipt_replay(
             if !metrics.watch_runtime_is_supervised() {
                 return;
             }
+            let PendingReceipt {
+                message_id,
+                event,
+                plan,
+            } = receipt;
+            if pinned_handlers_or_block(handlers.as_slice(), &receipts, &message_id, &plan)
+                .is_none()
+            {
+                continue;
+            }
             metrics.events_received.fetch_add(1, Ordering::Relaxed);
             match dispatch_durable_event(
-                &receipt.event,
+                &event,
                 watch_service.as_ref(),
                 &work_sender,
-                Some(receipt.message_id),
+                message_id.clone(),
+                plan,
             )
             .await
             {
                 Ok(()) => {}
                 Err(error) => {
-                    tracing::error!(%error, "pending Iris receipt replay stopped");
+                    tracing::error!(%error, receipt = %message_id, "pending Iris receipt replay stopped");
                     return;
                 }
             }
@@ -1096,7 +1160,8 @@ async fn dispatch_durable_event(
     event: &RiteEvent,
     watch_service: Option<&Arc<WatchService>>,
     work_sender: &tokio::sync::mpsc::Sender<IrisWorkItem>,
-    receipt_id: Option<String>,
+    receipt_id: String,
+    plan: HandlerPlan,
 ) -> Result<(), String> {
     if let Some(watches) = watch_service
         && watches.observe(event).is_err()
@@ -1107,6 +1172,7 @@ async fn dispatch_durable_event(
         .send(IrisWorkItem {
             event: event.clone(),
             receipt_id,
+            plan,
         })
         .await
         .map_err(|_| "Iris action receiver stopped".to_owned())
@@ -1124,12 +1190,17 @@ fn spawn_durable_iris_action(
             if !action_metrics.watch_runtime_is_supervised() {
                 break;
             }
-            let IrisWorkItem { event, receipt_id } = item;
+            let IrisWorkItem {
+                event,
+                receipt_id,
+                plan,
+            } = item;
             tracing::info!(source = %event.source, event_type = %event.event_type, action = ?event.action, "Iris event received");
-            let matched = handlers
-                .iter()
-                .filter(|handler| handler.matches(&event))
-                .collect::<Vec<_>>();
+            let Some(matched) =
+                pinned_handlers_or_block(handlers.as_slice(), &receipts, &receipt_id, &plan)
+            else {
+                continue;
+            };
             let matched_count = matched.len();
             if matched_count > 0 {
                 action_metrics
@@ -1193,9 +1264,6 @@ fn spawn_durable_iris_action(
                     }
                 }
             }
-            let Some(receipt_id) = receipt_id else {
-                continue;
-            };
             if !all_succeeded {
                 tracing::warn!(
                     receipt = %receipt_id,
@@ -1215,9 +1283,11 @@ fn spawn_durable_iris_action(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_retained(
     iris: &IrisSource,
     receipts: &ReceiptStore,
+    handlers: &[RiteHandler],
     metrics: &Metrics,
     watch_service: Option<&Arc<WatchService>>,
     work_sender: &tokio::sync::mpsc::Sender<IrisWorkItem>,
@@ -1270,14 +1340,18 @@ async fn reconcile_retained(
                 }
                 let event = IrisSource::parse_message(&message.to_string())
                     .map_err(|error| format!("retained message parse failed: {error}"))?;
-                match receipts.commit_message(message_id, thread_id.as_deref(), None, &event) {
+                let plan = handler_plan(handlers, &event)
+                    .map_err(|error| format!("retained handler plan failed: {error}"))?;
+                match receipts.commit_message(message_id, thread_id.as_deref(), None, &event, &plan)
+                {
                     Ok(CommitOutcome::Accepted) => {
                         metrics.events_received.fetch_add(1, Ordering::Relaxed);
                         dispatch_durable_event(
                             &event,
                             watch_service,
                             work_sender,
-                            Some(message_id.to_owned()),
+                            message_id.to_owned(),
+                            plan,
                         )
                         .await?;
                         dispatched += 1;

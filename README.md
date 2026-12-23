@@ -125,11 +125,19 @@ max_receipts = 4096
 
 With `receipt_state` configured, every received Iris message is committed to a versioned JSON
 state file (mode `0600`, one process lock) together with its opaque replay cursor before the
-event is acknowledged or the reconnect checkpoint may advance. The deduplication identity is the
-persisted subscription identity (`iris:<normalized base_url>`) plus the stable Iris message ID,
-so replayed frames and recovery sweeps never dispatch a second action for the same message.
-`max_receipts` is the bounded retention and deduplication horizon: only terminally handled
-records are pruned, oldest first, and pending receipts are never discarded.
+event is acknowledged or the reconnect checkpoint may advance. The state directory must not be
+group- or world-writable, so another local account cannot replace the state or lock file. The
+same atomic replacement pins the complete handler-configuration fingerprint and the selected
+handler plan (each handler name plus its action fingerprint), so a restart never re-plans a
+checkpointed message against changed configuration: if the running handlers differ from the
+pinned plan, startup replay refuses that receipt, logs the secret-free mismatch reason, and
+leaves the receipt pending for explicit operator reconciliation or reset. The deduplication
+identity is the persisted subscription identity (`iris:<normalized base_url>`) plus the stable
+Iris message ID, so replayed frames and recovery sweeps never dispatch a second action for the
+same message; a recognized replay is recorded with the explicit
+`deduplicated_no_second_receipt` disposition. `max_receipts` is the bounded retention and
+deduplication horizon: only terminally handled records are pruned, oldest first, and pending
+receipts are never discarded.
 
 On first start Rite records a retained-history baseline through Iris's generated `/v2` reader
 without dispatching historical messages, so enabling durable mode on an existing inbox does not
@@ -141,10 +149,11 @@ Iris-managed retained history, and clears the degraded record. Retained coverage
 `partial` with reason `source_limited` is the declared boundary of Iris-managed ingest storage;
 any other non-complete coverage fails closed with the reason recorded as the unresolved gap.
 
-Corrupt, unsupported-schema, group-readable, or subscription-mismatched state fails startup.
+Corrupt, unsupported-schema, group-readable state, a group/world-writable state directory, or
+subscription-mismatched state fails startup.
 The explicit reset procedure is: stop Rite, move or delete the state file (and its `.lock`
-sibling), then restart; Rite then records a fresh baseline. Pending receipts are replayed to
-action planning at startup. Because generic durable action execution is a separate slice, a
+sibling), then restart; Rite then records a fresh baseline. Pending receipts are replayed against
+their pinned handler plan at startup. Because generic durable action execution is a separate slice, a
 crash after a successful send but before the receipt is marked handled can repeat that send
 once (at-least-once); failed dispatches keep the receipt pending for restart replay. The state
 file can contain pending message bodies, so treat it as private. The initial retained-history
