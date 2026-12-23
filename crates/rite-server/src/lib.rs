@@ -1,10 +1,12 @@
 //! HTTP service for Rite.
 
+pub mod deliveries;
 pub mod dispatch;
 pub mod mcp;
 pub mod receipts;
 mod watch_read;
 mod watch_runtime;
+use deliveries::DeliveryPolicy;
 use watch_runtime::{ActionDispatchGate, ActionDispatchPermit, WatchService};
 
 use std::{
@@ -14,7 +16,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use axum::{Router, routing::get};
@@ -111,11 +113,50 @@ pub struct IrisReceiptStateConfig {
     /// Maximum retained receipt records; also the deduplication horizon.
     #[serde(default = "default_max_receipts")]
     pub max_receipts: usize,
+    /// Explicit per-delivery request timeout in milliseconds.
+    #[serde(default = "default_delivery_timeout_ms")]
+    pub delivery_timeout_ms: u64,
+    /// Maximum started attempts per handler delivery.
+    #[serde(default = "default_delivery_max_attempts")]
+    pub delivery_max_attempts: u32,
+    /// Base delay for the first provably-safe retry, in milliseconds.
+    #[serde(default = "default_delivery_base_backoff_ms")]
+    pub delivery_base_backoff_ms: u64,
+    /// Cap for exponential safe-retry backoff, in milliseconds.
+    #[serde(default = "default_delivery_max_backoff_ms")]
+    pub delivery_max_backoff_ms: u64,
 }
 
 fn default_max_receipts() -> usize {
     receipts::DEFAULT_MAX_RECEIPTS
 }
+
+fn default_delivery_timeout_ms() -> u64 {
+    10_000
+}
+
+fn default_delivery_max_attempts() -> u32 {
+    5
+}
+
+fn default_delivery_base_backoff_ms() -> u64 {
+    500
+}
+
+fn default_delivery_max_backoff_ms() -> u64 {
+    60_000
+}
+
+/// Bounds for the durable delivery policy accepted from configuration.
+pub const MIN_DELIVERY_TIMEOUT_MS: u64 = 100;
+/// Upper bound for the durable delivery request timeout.
+pub const MAX_DELIVERY_TIMEOUT_MS: u64 = 300_000;
+/// Upper bound for durable delivery attempts.
+pub const MAX_DELIVERY_ATTEMPTS: u32 = 10;
+/// Lower bound for the safe-retry base delay.
+pub const MIN_DELIVERY_BASE_BACKOFF_MS: u64 = 10;
+/// Upper bound for the safe-retry backoff cap.
+pub const MAX_DELIVERY_BACKOFF_MS: u64 = 3_600_000;
 
 /// Shared HTTP application state.
 #[derive(Clone)]
@@ -129,6 +170,8 @@ pub struct AppState {
     pub iris_receipt_config: Option<ReceiptStoreConfig>,
     /// Opened durable Iris receipt store, when serving with durable mode.
     pub iris_receipts: Option<Arc<ReceiptStore>>,
+    /// Bounded durable per-handler delivery execution policy.
+    pub delivery_policy: DeliveryPolicy,
     pub metrics: Arc<Metrics>,
 }
 
@@ -387,6 +430,44 @@ fn validate_iris_receipt_config(iris: Option<&IrisConfig>, diagnostics: &mut Vec
             message: "Iris receipt_state requires an enabled iris source".into(),
         });
     }
+    if !(MIN_DELIVERY_TIMEOUT_MS..=MAX_DELIVERY_TIMEOUT_MS)
+        .contains(&receipt_state.delivery_timeout_ms)
+    {
+        diagnostics.push(Diagnostic {
+            level: DiagnosticLevel::Error,
+            message: format!(
+                "Iris receipt_state.delivery_timeout_ms must be between {MIN_DELIVERY_TIMEOUT_MS} and {MAX_DELIVERY_TIMEOUT_MS}"
+            ),
+        });
+    }
+    if receipt_state.delivery_max_attempts == 0
+        || receipt_state.delivery_max_attempts > MAX_DELIVERY_ATTEMPTS
+    {
+        diagnostics.push(Diagnostic {
+            level: DiagnosticLevel::Error,
+            message: format!(
+                "Iris receipt_state.delivery_max_attempts must be between 1 and {MAX_DELIVERY_ATTEMPTS}"
+            ),
+        });
+    }
+    if receipt_state.delivery_base_backoff_ms < MIN_DELIVERY_BASE_BACKOFF_MS
+        || receipt_state.delivery_base_backoff_ms > MAX_DELIVERY_BACKOFF_MS
+    {
+        diagnostics.push(Diagnostic {
+            level: DiagnosticLevel::Error,
+            message: format!(
+                "Iris receipt_state.delivery_base_backoff_ms must be between {MIN_DELIVERY_BASE_BACKOFF_MS} and {MAX_DELIVERY_BACKOFF_MS}"
+            ),
+        });
+    }
+    if receipt_state.delivery_max_backoff_ms < receipt_state.delivery_base_backoff_ms
+        || receipt_state.delivery_max_backoff_ms > MAX_DELIVERY_BACKOFF_MS
+    {
+        diagnostics.push(Diagnostic {
+            level: DiagnosticLevel::Error,
+            message: "Iris receipt_state.delivery_max_backoff_ms must be at least delivery_base_backoff_ms and at most the supported maximum".into(),
+        });
+    }
 }
 
 fn validate_handler_config(
@@ -562,6 +643,12 @@ async fn health() -> &'static str {
 /// surface that can truthfully address the running server.
 #[must_use]
 pub(crate) fn status_snapshot(state: &AppState) -> serde_json::Value {
+    let delivery_health = state
+        .iris_receipts
+        .as_ref()
+        .map_or_else(receipts::DeliveryHealth::default, |store| {
+            store.delivery_health()
+        });
     serde_json::json!({
         "events_received": state.metrics.events_received.load(Ordering::Relaxed),
         "events_matched": state.metrics.events_matched.load(Ordering::Relaxed),
@@ -569,6 +656,17 @@ pub(crate) fn status_snapshot(state: &AppState) -> serde_json::Value {
         "actions_failed": state.metrics.actions_failed.load(Ordering::Relaxed),
         "uptime_seconds": state.metrics.started_at.elapsed().as_secs(),
         "handlers_loaded": state.handlers.len(),
+        "durable_deliveries": state.iris_receipts.is_some(),
+        "deliveries": {
+            "pending": delivery_health.pending,
+            "attempting": delivery_health.attempting,
+            "retry_wait": delivery_health.retry_wait,
+            "due_retry_wait": delivery_health.due_retry_wait,
+            "accepted": delivery_health.accepted,
+            "uncertain": delivery_health.uncertain,
+            "terminal": delivery_health.terminal,
+            "pending_receipts": delivery_health.pending_receipts,
+        },
     })
 }
 
@@ -598,6 +696,14 @@ pub fn configured_state(secret: &str, config: RiteConfig) -> rite_core::Result<A
             path: state.path.clone(),
             max_receipts: state.max_receipts,
         });
+    let delivery_policy = iris_config
+        .and_then(|iris| iris.receipt_state.as_ref())
+        .map_or_else(DeliveryPolicy::default, |state| DeliveryPolicy {
+            request_timeout: Duration::from_millis(state.delivery_timeout_ms),
+            max_attempts: state.delivery_max_attempts,
+            base_backoff_ms: state.delivery_base_backoff_ms,
+            max_backoff_ms: state.delivery_max_backoff_ms,
+        });
     let mut sources: BTreeMap<String, Arc<dyn EventSource>> = BTreeMap::new();
     sources.insert("github".into(), Arc::new(GitHubSource::new(secret)?));
     if let Some(kuma) = config.sources.uptime_kuma.filter(|config| config.enabled) {
@@ -613,6 +719,7 @@ pub fn configured_state(secret: &str, config: RiteConfig) -> rite_core::Result<A
         iris,
         iris_receipt_config,
         iris_receipts: None,
+        delivery_policy,
         metrics: Arc::new(metrics),
     })
 }
@@ -768,7 +875,15 @@ fn start_iris_subscription_tasks(state: &AppState) -> Vec<tokio::task::JoinHandl
     let metrics = Arc::clone(&state.metrics);
     let watch_service = state.metrics.watch_service.get().cloned();
     if let Some(receipts) = state.iris_receipts.clone() {
-        return start_durable_iris_tasks(iris, receipts, handlers, client, metrics, watch_service);
+        return start_durable_iris_tasks(
+            iris,
+            receipts,
+            handlers,
+            client,
+            metrics,
+            watch_service,
+            state.delivery_policy,
+        );
     }
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
     let (action_sender, action_receiver) = tokio::sync::mpsc::channel(64);
@@ -881,9 +996,7 @@ fn spawn_iris_action_task(
 }
 
 struct IrisWorkItem {
-    event: RiteEvent,
     receipt_id: String,
-    plan: HandlerPlan,
 }
 
 #[derive(Clone, Copy)]
@@ -897,6 +1010,7 @@ struct RetainedSnapshotData {
     messages: Vec<serde_json::Value>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_durable_iris_tasks(
     iris: IrisSource,
     receipts: Arc<ReceiptStore>,
@@ -904,6 +1018,7 @@ fn start_durable_iris_tasks(
     client: reqwest::Client,
     metrics: Arc<Metrics>,
     watch_service: Option<Arc<WatchService>>,
+    policy: DeliveryPolicy,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let (stream_sender, stream_receiver) = tokio::sync::mpsc::channel::<IrisStreamItem>(64);
     let (work_sender, work_receiver) = tokio::sync::mpsc::channel::<IrisWorkItem>(64);
@@ -925,6 +1040,8 @@ fn start_durable_iris_tasks(
         handlers.clone(),
         client,
         Arc::clone(&receipts),
+        policy,
+        work_sender.clone(),
         work_receiver,
     );
     let replay_task =
@@ -1043,12 +1160,14 @@ fn spawn_durable_iris_ingress(
                                 resume.send_replace(Some(cursor.clone()));
                             }
                             metrics.events_received.fetch_add(1, Ordering::Relaxed);
+                            if !plan.handlers.is_empty() {
+                                metrics.events_matched.fetch_add(1, Ordering::Relaxed);
+                            }
                             if let Err(error) = dispatch_durable_event(
                                 &delivery.event,
                                 watch_service.as_ref(),
                                 &work_sender,
                                 delivery.message_id.clone(),
-                                plan,
                             )
                             .await
                             {
@@ -1137,12 +1256,14 @@ fn spawn_pending_receipt_replay(
                 continue;
             }
             metrics.events_received.fetch_add(1, Ordering::Relaxed);
+            if !plan.handlers.is_empty() {
+                metrics.events_matched.fetch_add(1, Ordering::Relaxed);
+            }
             match dispatch_durable_event(
                 &event,
                 watch_service.as_ref(),
                 &work_sender,
                 message_id.clone(),
-                plan,
             )
             .await
             {
@@ -1161,7 +1282,6 @@ async fn dispatch_durable_event(
     watch_service: Option<&Arc<WatchService>>,
     work_sender: &tokio::sync::mpsc::Sender<IrisWorkItem>,
     receipt_id: String,
-    plan: HandlerPlan,
 ) -> Result<(), String> {
     if let Some(watches) = watch_service
         && watches.observe(event).is_err()
@@ -1169,11 +1289,7 @@ async fn dispatch_durable_event(
         return Err("watch observation failed".to_owned());
     }
     work_sender
-        .send(IrisWorkItem {
-            event: event.clone(),
-            receipt_id,
-            plan,
-        })
+        .send(IrisWorkItem { receipt_id })
         .await
         .map_err(|_| "Iris action receiver stopped".to_owned())
 }
@@ -1183,6 +1299,8 @@ fn spawn_durable_iris_action(
     handlers: Arc<Vec<RiteHandler>>,
     client: reqwest::Client,
     receipts: Arc<ReceiptStore>,
+    policy: DeliveryPolicy,
+    work_sender: tokio::sync::mpsc::Sender<IrisWorkItem>,
     mut action_receiver: tokio::sync::mpsc::Receiver<IrisWorkItem>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1190,97 +1308,64 @@ fn spawn_durable_iris_action(
             if !action_metrics.watch_runtime_is_supervised() {
                 break;
             }
-            let IrisWorkItem {
-                event,
-                receipt_id,
-                plan,
-            } = item;
-            tracing::info!(source = %event.source, event_type = %event.event_type, action = ?event.action, "Iris event received");
-            let Some(matched) =
-                pinned_handlers_or_block(handlers.as_slice(), &receipts, &receipt_id, &plan)
-            else {
-                continue;
-            };
-            let matched_count = matched.len();
-            if matched_count > 0 {
-                action_metrics
-                    .events_matched
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            let mut all_succeeded = true;
-            for handler in matched {
-                if !action_metrics.watch_runtime_is_supervised() {
-                    break;
-                }
-                tracing::info!(handler = %handler.name, "Iris event matched handler");
-                let RiteAction::HttpPost {
-                    url,
-                    headers,
-                    body_template,
-                    body_json,
-                } = &handler.action;
-                match http_post_request(
-                    &client,
-                    url,
-                    headers,
-                    body_template.as_deref(),
-                    body_json.as_ref(),
-                    &event,
-                ) {
-                    Ok(request) => {
-                        let Some(_permit) = action_metrics.authorize_action_dispatch() else {
-                            all_succeeded = false;
-                            break;
-                        };
-                        match request.send().await {
-                            Ok(response) if response.status().is_success() => {
-                                action_metrics
-                                    .actions_succeeded
-                                    .fetch_add(1, Ordering::Relaxed);
-                                tracing::info!(handler = %handler.name, "Iris event action completed");
-                            }
-                            Ok(response) => {
-                                action_metrics
-                                    .actions_failed
-                                    .fetch_add(1, Ordering::Relaxed);
-                                all_succeeded = false;
-                                tracing::warn!(handler = %handler.name, status = %response.status(), "Iris event action returned failure status");
-                            }
-                            Err(_error) => {
-                                action_metrics
-                                    .actions_failed
-                                    .fetch_add(1, Ordering::Relaxed);
-                                all_succeeded = false;
-                                tracing::warn!(handler = %handler.name, "Iris event action request failed");
-                            }
-                        }
+            let receipt_id = item.receipt_id;
+            let authorize = || action_metrics.authorize_action_dispatch();
+            match deliveries::dispatch_receipt(
+                &receipts,
+                handlers.as_slice(),
+                &client,
+                policy,
+                &authorize,
+                &receipt_id,
+            )
+            .await
+            {
+                Ok(report) => {
+                    if report.matched > 0 {
+                        tracing::info!(
+                            receipt = %receipt_id,
+                            matched = report.matched,
+                            "Iris event matched durable handlers"
+                        );
                     }
-                    Err(error) => {
+                    if report.accepted > 0 {
+                        action_metrics
+                            .actions_succeeded
+                            .fetch_add(report.accepted as u64, Ordering::Relaxed);
+                    }
+                    let failed = report.retried + report.uncertain + report.terminal;
+                    if failed > 0 {
                         action_metrics
                             .actions_failed
-                            .fetch_add(1, Ordering::Relaxed);
-                        all_succeeded = false;
-                        tracing::warn!(handler = %handler.name, error = %error, "Iris event action request could not be built");
+                            .fetch_add(failed as u64, Ordering::Relaxed);
+                    }
+                    if let Some(deadline) = report.next_retry_at_ms {
+                        schedule_retry_wakeup(work_sender.clone(), receipt_id, deadline);
                     }
                 }
-            }
-            if !all_succeeded {
-                tracing::warn!(
-                    receipt = %receipt_id,
-                    "Iris action dispatch failed; receipt remains pending for restart replay"
-                );
-                continue;
-            }
-            let outcome = if matched_count == 0 {
-                "no_match"
-            } else {
-                "dispatched"
-            };
-            if let Err(error) = receipts.mark_handled(&receipt_id, outcome) {
-                tracing::warn!(%error, receipt = %receipt_id, "cannot persist handled Iris receipt");
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        receipt = %receipt_id,
+                        "durable delivery dispatch failed; receipt remains pending"
+                    );
+                }
             }
         }
     })
+}
+
+/// Re-enqueues a receipt when its earliest scheduled safe retry is due.
+fn schedule_retry_wakeup(
+    work_sender: tokio::sync::mpsc::Sender<IrisWorkItem>,
+    receipt_id: String,
+    deadline_ms: i64,
+) {
+    let delay_ms = deadline_ms.saturating_sub(receipts::now_millis()).max(0);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(u64::try_from(delay_ms).unwrap_or(0))).await;
+        let _ = work_sender.send(IrisWorkItem { receipt_id }).await;
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1351,7 +1436,6 @@ async fn reconcile_retained(
                             watch_service,
                             work_sender,
                             message_id.to_owned(),
-                            plan,
                         )
                         .await?;
                         dispatched += 1;
@@ -1592,6 +1676,8 @@ mod tests {
         let expected = [
             "actions_failed",
             "actions_succeeded",
+            "deliveries",
+            "durable_deliveries",
             "events_matched",
             "events_received",
             "handlers_loaded",
@@ -1601,10 +1687,39 @@ mod tests {
         .map(String::from)
         .collect::<BTreeSet<_>>();
         assert_eq!(keys, expected);
-        assert!(
-            object.values().all(serde_json::Value::is_u64),
-            "every status value is a nonnegative integer: {status}"
-        );
+        for (key, value) in object {
+            match key.as_str() {
+                "durable_deliveries" => assert!(value.is_boolean()),
+                "deliveries" => {
+                    let deliveries = value.as_object().expect("deliveries is an object");
+                    let delivery_keys = [
+                        "accepted",
+                        "attempting",
+                        "due_retry_wait",
+                        "pending",
+                        "pending_receipts",
+                        "retry_wait",
+                        "terminal",
+                        "uncertain",
+                    ]
+                    .into_iter()
+                    .map(String::from)
+                    .collect::<BTreeSet<_>>();
+                    assert_eq!(
+                        deliveries.keys().cloned().collect::<BTreeSet<_>>(),
+                        delivery_keys
+                    );
+                    assert!(
+                        deliveries.values().all(serde_json::Value::is_u64),
+                        "every delivery health value is a nonnegative integer: {status}"
+                    );
+                }
+                _ => assert!(
+                    value.is_u64(),
+                    "every scalar status value is a nonnegative integer: {status}"
+                ),
+            }
+        }
     }
 
     async fn capture_request(
