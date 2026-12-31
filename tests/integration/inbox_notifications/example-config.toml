@@ -1,0 +1,63 @@
+# Example Rite configuration for the agent-message notification path.
+#
+# This file is documentation, not deployed state. It is parsed in the Rite test
+# suite by crates/rite-server/tests/inbox_notification_example_config.rs with
+# the production `load_config` and `validate` functions.
+#
+# Replace the loopback Iris URL, the destination URL and the durable state path
+# before use. Keep the destination static: never interpolate a URL, header,
+# recipient, credential or command from a message. See
+# docs/guides/inbox-notifications.md for the full contract, credential
+# separation, recovery procedure and the separately explicit opt-in live
+# recipe.
+
+[sources.iris]
+enabled = true
+base_url = "http://127.0.0.1:19876"
+# Set only when the Iris deployment also sets IRIS_API_TOKEN. When Iris sets
+# that deployment-wide token, every HTTP route requires it, including ingest;
+# keep the bridge's per-source ingest secret separate from this reader token.
+# api_token = "set-through-your-secret-manager"
+
+[sources.iris.receipt_state]
+# Durable receipt/checkpoint state; the parent directory must be owned by the
+# service user with mode 0700 or 0755 and the file is written 0600.
+path = "/var/lib/rite/iris-receipts.json"
+max_receipts = 512
+delivery_timeout_ms = 10000
+delivery_max_attempts = 5
+delivery_base_backoff_ms = 250
+delivery_max_backoff_ms = 30000
+
+# One static destination for opted-in turn-ended notifications. The nested
+# `path_equals` predicates are the approved generic matcher; every literal
+# path is evaluated against the normalized Iris message carried in Rite's
+# event metadata. The body is a structured JSON template: the quoted reply
+# text is inserted as a JSON string value, never concatenated as raw JSON.
+[[rites]]
+name = "agent-turn-ended"
+source = "iris"
+match = { all_of = [
+  { path_equals = { path = ["metadata", "message", "source"], value = "agent_hook" } },
+  { path_equals = { path = ["metadata", "message", "metadata", "schema_version"], value = 1 } },
+  { path_equals = { path = ["metadata", "message", "metadata", "installation_id"], value = "claude-code-workstation-1" } },
+  { path_equals = { path = ["metadata", "message", "metadata", "event_kind"], value = "turn_ended" } },
+  { path_equals = { path = ["metadata", "message", "metadata", "direction"], value = "inbound" } },
+  { path_equals = { path = ["metadata", "message", "metadata", "content_opt_in"], value = true } },
+] }
+action = { type = "http_post", url = "http://127.0.0.1:19877/notify", headers = { "content-type" = "application/json" }, body_json = { body = "{{metadata.message.body}}", event_kind = "{{metadata.message.metadata.event_kind}}" } }
+
+# The same policy shape for attention events. Attention is a static
+# notification, never a permission approval or a session-control command.
+[[rites]]
+name = "agent-attention"
+source = "iris"
+match = { all_of = [
+  { path_equals = { path = ["metadata", "message", "source"], value = "agent_hook" } },
+  { path_equals = { path = ["metadata", "message", "metadata", "schema_version"], value = 1 } },
+  { path_equals = { path = ["metadata", "message", "metadata", "installation_id"], value = "claude-code-workstation-1" } },
+  { path_equals = { path = ["metadata", "message", "metadata", "event_kind"], value = "attention_required" } },
+  { path_equals = { path = ["metadata", "message", "metadata", "direction"], value = "inbound" } },
+  { path_equals = { path = ["metadata", "message", "metadata", "content_opt_in"], value = true } },
+] }
+action = { type = "http_post", url = "http://127.0.0.1:19877/notify-attention", headers = { "content-type" = "application/json" }, body_json = { body = "{{metadata.message.body}}", event_kind = "{{metadata.message.metadata.event_kind}}" } }

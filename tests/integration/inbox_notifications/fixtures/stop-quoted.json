@@ -1,0 +1,10 @@
+{
+  "session_id": "synthetic-session-1",
+  "prompt_id": "synthetic-prompt-1",
+  "transcript_path": "/synthetic/transcripts/a.jsonl",
+  "cwd": "/synthetic/projects/a",
+  "permission_mode": "default",
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "Synthetic reply with \"quotes\"\nand\ttabs \\ backslashes — π"
+}
