@@ -1,0 +1,6 @@
+{
+  "session_id": "synthetic-session-1",
+  "hook_event_name": "Notification",
+  "notification_type": "permission_prompt",
+  "message": "Synthetic attention text"
+}

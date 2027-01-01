@@ -1,0 +1,5 @@
+{
+  "session_id": "synthetic-session-1",
+  "hook_event_name": "StopFailure",
+  "error_type": "synthetic-unsupported"
+}
