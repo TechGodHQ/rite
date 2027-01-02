@@ -337,6 +337,20 @@ pub struct DeliveryHealth {
     pub pending_receipts: u64,
 }
 
+impl DeliveryHealth {
+    /// Adds one store's health counters into this aggregate.
+    pub fn absorb(&mut self, other: &Self) {
+        self.pending += other.pending;
+        self.attempting += other.attempting;
+        self.retry_wait += other.retry_wait;
+        self.accepted += other.accepted;
+        self.uncertain += other.uncertain;
+        self.terminal += other.terminal;
+        self.due_retry_wait += other.due_retry_wait;
+        self.pending_receipts += other.pending_receipts;
+    }
+}
+
 /// Stable delivery identity over subscription, message, handler and the
 /// pinned action fingerprint.
 #[must_use]
@@ -534,6 +548,29 @@ impl ReceiptStore {
     #[must_use]
     pub fn checkpoint(&self) -> Option<String> {
         self.lock().checkpoint.clone()
+    }
+
+    /// Advances the durable checkpoint without recording a receipt.
+    ///
+    /// Used by subscription sources whose cursor domain is a decimal integer
+    /// when a position carries no deliverable event (an ignored change, or a
+    /// visible rebaseline). The checkpoint never moves backwards within that
+    /// domain.
+    pub fn advance_checkpoint(&self, cursor: &str) -> Result<(), ReceiptError> {
+        let new_cursor: u64 = cursor.parse().map_err(|_| ReceiptError::Corrupt)?;
+        let mut guard = self.lock();
+        if let Some(current) = guard.checkpoint.as_deref() {
+            let current_cursor: u64 = current.parse().map_err(|_| ReceiptError::Corrupt)?;
+            if new_cursor <= current_cursor {
+                return Ok(());
+            }
+        }
+        let mut next = guard.clone();
+        next.checkpoint = Some(cursor.to_owned());
+        next.checkpoint_at_ms = Some(now_millis());
+        persist_file(&self.path, &next)?;
+        *guard = next;
+        Ok(())
     }
 
     /// Whether the initial baseline snapshot has been recorded.
