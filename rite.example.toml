@@ -9,6 +9,13 @@ enabled = true
 base_url = "http://127.0.0.1:9876"
 # api_token = "set-through-your-secret-manager"
 
+# BotSitter publishes an ordered change stream; Rite follows it and reacts.
+# Reads are unauthenticated until BotSitter auth lands, so api_key is optional.
+[sources.botsitter]
+enabled = true
+base_url = "http://127.0.0.1:9877"
+# api_key = "set-through-your-secret-manager"
+
 # Uptime Kuma sends base64 HMAC-SHA256 in its Signature header. A secret is required.
 [sources.uptime_kuma]
 enabled = true
@@ -25,3 +32,10 @@ name = "inbox-attention"
 source = "iris"
 match = { all_of = [{ path_equals = { path = ["metadata", "message", "source"], value = "agent_hook" } }, { path_equals = { path = ["metadata", "message", "metadata", "schema_version"], value = 1 } }, { path_equals = { path = ["metadata", "message", "metadata", "installation_id"], value = "synthetic-alpha" } }, { path_equals = { path = ["metadata", "message", "metadata", "event_kind"], value = "attention_required" } }, { path_equals = { path = ["metadata", "message", "metadata", "direction"], value = "inbound" } }, { path_equals = { path = ["metadata", "message", "metadata", "content_opt_in"], value = true } }] }
 action = { type = "http_post", url = "https://example.test/hooks/inbox", body_json = { body = "{{metadata.message.body}}", provider = "telegram.synthetic" } }
+
+# React only when a person writes, never to an agent's own reply.
+[[rites]]
+name = "botsitter-person-message"
+source = "botsitter"
+match = { event_type = "message", author_kind = "person" }
+action = { type = "http_post", url = "https://example.test/hooks/botsitter-person", headers = { "content-type" = "application/json" }, body_json = { body = "{{body}}", topic_id = "{{metadata.topic_id}}", task_id = "{{metadata.task_id}}", author_id = "{{metadata.author_id}}" } }

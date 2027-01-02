@@ -30,6 +30,7 @@ use rite_core::{
     RiteEvent, RiteHandler, RiteWatch,
 };
 use rite_sources::{
+    botsitter::{BotSitterControl, BotSitterSource, BotSitterStreamItem},
     github::GitHubSource,
     iris::{IrisControl, IrisSource, IrisStreamItem, RetainedCoverage},
     uptime_kuma::UptimeKumaSource,
@@ -80,6 +81,8 @@ pub struct WatchStateConfig {
 pub struct SourcesConfig {
     /// Optional Iris SSE subscription source.
     pub iris: Option<IrisConfig>,
+    /// Optional `BotSitter` change-stream subscription source.
+    pub botsitter: Option<BotSitterConfig>,
     /// Optional authenticated Uptime Kuma webhook source.
     pub uptime_kuma: Option<UptimeKumaConfig>,
 }
@@ -102,12 +105,26 @@ pub struct IrisConfig {
     pub api_token: Option<String>,
     /// Explicit opt-in durable receipt/checkpoint state.
     #[serde(default)]
-    pub receipt_state: Option<IrisReceiptStateConfig>,
+    pub receipt_state: Option<ReceiptStateConfig>,
 }
 
-/// Durable Iris receipt state configuration.
+/// `BotSitter` change-stream subscription configuration.
 #[derive(Debug, Clone, Deserialize)]
-pub struct IrisReceiptStateConfig {
+pub struct BotSitterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub base_url: String,
+    /// Optional bearer key sent on every `BotSitter` request.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Explicit opt-in durable receipt/checkpoint state.
+    #[serde(default)]
+    pub receipt_state: Option<ReceiptStateConfig>,
+}
+
+/// Durable subscription receipt state configuration shared by subscription sources.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReceiptStateConfig {
     /// Versioned state file path, relative to the process working directory when not absolute.
     pub path: PathBuf,
     /// Maximum retained receipt records; also the deduplication horizon.
@@ -126,6 +143,9 @@ pub struct IrisReceiptStateConfig {
     #[serde(default = "default_delivery_max_backoff_ms")]
     pub delivery_max_backoff_ms: u64,
 }
+
+/// Backwards-compatible name for the Iris receipt state configuration.
+pub type IrisReceiptStateConfig = ReceiptStateConfig;
 
 fn default_max_receipts() -> usize {
     receipts::DEFAULT_MAX_RECEIPTS
@@ -170,6 +190,12 @@ pub struct AppState {
     pub iris_receipt_config: Option<ReceiptStoreConfig>,
     /// Opened durable Iris receipt store, when serving with durable mode.
     pub iris_receipts: Option<Arc<ReceiptStore>>,
+    /// Optional `BotSitter` change-stream subscription source.
+    pub botsitter: Option<BotSitterSource>,
+    /// Durable `BotSitter` receipt configuration, when opted in.
+    pub botsitter_receipt_config: Option<ReceiptStoreConfig>,
+    /// Opened durable `BotSitter` receipt store, when serving with durable mode.
+    pub botsitter_receipts: Option<Arc<ReceiptStore>>,
     /// Bounded durable per-handler delivery execution policy.
     pub delivery_policy: DeliveryPolicy,
     pub metrics: Arc<Metrics>,
@@ -333,6 +359,7 @@ pub fn validate(config: &RiteConfig) -> Vec<Diagnostic> {
     let configured_sources = [
         Some("github"),
         config.sources.iris.as_ref().map(|_| "iris"),
+        config.sources.botsitter.as_ref().map(|_| "botsitter"),
         config.sources.uptime_kuma.as_ref().map(|_| "uptime_kuma"),
     ]
     .into_iter()
@@ -370,7 +397,8 @@ pub fn validate(config: &RiteConfig) -> Vec<Diagnostic> {
             Some(_) => {}
         }
     }
-    validate_iris_receipt_config(config.sources.iris.as_ref(), &mut diagnostics);
+    validate_botsitter_config(config.sources.botsitter.as_ref(), &mut diagnostics);
+    validate_subscription_receipt_configs(config, &mut diagnostics);
     if let Some(kuma) = &config.sources.uptime_kuma
         && kuma.enabled
         && kuma.secret.trim().is_empty()
@@ -393,6 +421,12 @@ pub fn validate(config: &RiteConfig) -> Vec<Diagnostic> {
             .map(|_| "iris"),
         config
             .sources
+            .botsitter
+            .as_ref()
+            .filter(|source| source.enabled)
+            .map(|_| "botsitter"),
+        config
+            .sources
             .uptime_kuma
             .as_ref()
             .filter(|source| source.enabled)
@@ -405,29 +439,98 @@ pub fn validate(config: &RiteConfig) -> Vec<Diagnostic> {
     diagnostics
 }
 
-fn validate_iris_receipt_config(iris: Option<&IrisConfig>, diagnostics: &mut Vec<Diagnostic>) {
-    let Some(receipt_state) = iris.and_then(|iris| iris.receipt_state.as_ref()) else {
+fn validate_botsitter_config(
+    botsitter: Option<&BotSitterConfig>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(botsitter) = botsitter else {
+        return;
+    };
+    if !botsitter.enabled {
+        return;
+    }
+    if botsitter.base_url.trim().is_empty() {
+        diagnostics.push(Diagnostic {
+            level: DiagnosticLevel::Error,
+            message: "enabled source 'botsitter' has an empty base_url".into(),
+        });
+        return;
+    }
+    match botsitter.api_key.as_deref() {
+        Some(key) if key.trim().is_empty() => diagnostics.push(Diagnostic {
+            level: DiagnosticLevel::Error,
+            message: "enabled source 'botsitter' has a blank api_key".into(),
+        }),
+        None => diagnostics.push(Diagnostic {
+            level: DiagnosticLevel::Warning,
+            message: "enabled source 'botsitter' has no api_key; this only works while BotSitter reads are unauthenticated".into(),
+        }),
+        Some(_) => {}
+    }
+}
+
+fn validate_subscription_receipt_configs(config: &RiteConfig, diagnostics: &mut Vec<Diagnostic>) {
+    validate_receipt_config(
+        "Iris",
+        config
+            .sources
+            .iris
+            .as_ref()
+            .is_some_and(|iris| iris.enabled),
+        config
+            .sources
+            .iris
+            .as_ref()
+            .and_then(|iris| iris.receipt_state.as_ref()),
+        diagnostics,
+    );
+    validate_receipt_config(
+        "BotSitter",
+        config
+            .sources
+            .botsitter
+            .as_ref()
+            .is_some_and(|botsitter| botsitter.enabled),
+        config
+            .sources
+            .botsitter
+            .as_ref()
+            .and_then(|botsitter| botsitter.receipt_state.as_ref()),
+        diagnostics,
+    );
+}
+
+fn validate_receipt_config(
+    source_label: &str,
+    source_enabled: bool,
+    receipt_state: Option<&ReceiptStateConfig>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(receipt_state) = receipt_state else {
         return;
     };
     if receipt_state.path.as_os_str().is_empty() || receipt_state.path.file_name().is_none() {
         diagnostics.push(Diagnostic {
             level: DiagnosticLevel::Error,
-            message: "Iris receipt_state.path must name a state file".into(),
+            message: format!("{source_label} receipt_state.path must name a state file"),
         });
     }
     if receipt_state.max_receipts < receipts::MIN_MAX_RECEIPTS {
         diagnostics.push(Diagnostic {
             level: DiagnosticLevel::Error,
             message: format!(
-                "Iris receipt_state.max_receipts must be at least {}",
+                "{source_label} receipt_state.max_receipts must be at least {}",
                 receipts::MIN_MAX_RECEIPTS
             ),
         });
     }
-    if !iris.is_some_and(|iris| iris.enabled) {
+    if !source_enabled {
         diagnostics.push(Diagnostic {
             level: DiagnosticLevel::Error,
-            message: "Iris receipt_state requires an enabled iris source".into(),
+            message: format!(
+                "{source_label} receipt_state requires an enabled {} source",
+                source_label.to_lowercase()
+            ),
         });
     }
     if !(MIN_DELIVERY_TIMEOUT_MS..=MAX_DELIVERY_TIMEOUT_MS)
@@ -436,7 +539,7 @@ fn validate_iris_receipt_config(iris: Option<&IrisConfig>, diagnostics: &mut Vec
         diagnostics.push(Diagnostic {
             level: DiagnosticLevel::Error,
             message: format!(
-                "Iris receipt_state.delivery_timeout_ms must be between {MIN_DELIVERY_TIMEOUT_MS} and {MAX_DELIVERY_TIMEOUT_MS}"
+                "{source_label} receipt_state.delivery_timeout_ms must be between {MIN_DELIVERY_TIMEOUT_MS} and {MAX_DELIVERY_TIMEOUT_MS}"
             ),
         });
     }
@@ -446,7 +549,7 @@ fn validate_iris_receipt_config(iris: Option<&IrisConfig>, diagnostics: &mut Vec
         diagnostics.push(Diagnostic {
             level: DiagnosticLevel::Error,
             message: format!(
-                "Iris receipt_state.delivery_max_attempts must be between 1 and {MAX_DELIVERY_ATTEMPTS}"
+                "{source_label} receipt_state.delivery_max_attempts must be between 1 and {MAX_DELIVERY_ATTEMPTS}"
             ),
         });
     }
@@ -456,7 +559,7 @@ fn validate_iris_receipt_config(iris: Option<&IrisConfig>, diagnostics: &mut Vec
         diagnostics.push(Diagnostic {
             level: DiagnosticLevel::Error,
             message: format!(
-                "Iris receipt_state.delivery_base_backoff_ms must be between {MIN_DELIVERY_BASE_BACKOFF_MS} and {MAX_DELIVERY_BACKOFF_MS}"
+                "{source_label} receipt_state.delivery_base_backoff_ms must be between {MIN_DELIVERY_BASE_BACKOFF_MS} and {MAX_DELIVERY_BACKOFF_MS}"
             ),
         });
     }
@@ -465,7 +568,9 @@ fn validate_iris_receipt_config(iris: Option<&IrisConfig>, diagnostics: &mut Vec
     {
         diagnostics.push(Diagnostic {
             level: DiagnosticLevel::Error,
-            message: "Iris receipt_state.delivery_max_backoff_ms must be at least delivery_base_backoff_ms and at most the supported maximum".into(),
+            message: format!(
+                "{source_label} receipt_state.delivery_max_backoff_ms must be at least delivery_base_backoff_ms and at most the supported maximum"
+            ),
         });
     }
 }
@@ -614,12 +719,19 @@ fn validate_watch_config(
 pub fn startup_summary(config: &RiteConfig) -> String {
     let source_count = 1
         + usize::from(config.sources.iris.is_some())
+        + usize::from(config.sources.botsitter.is_some())
         + usize::from(config.sources.uptime_kuma.is_some());
     let enabled_count =
         1 + usize::from(
             config
                 .sources
                 .iris
+                .as_ref()
+                .is_some_and(|source| source.enabled),
+        ) + usize::from(
+            config
+                .sources
+                .botsitter
                 .as_ref()
                 .is_some_and(|source| source.enabled),
         ) + usize::from(
@@ -643,12 +755,13 @@ async fn health() -> &'static str {
 /// surface that can truthfully address the running server.
 #[must_use]
 pub(crate) fn status_snapshot(state: &AppState) -> serde_json::Value {
-    let delivery_health = state
-        .iris_receipts
-        .as_ref()
-        .map_or_else(receipts::DeliveryHealth::default, |store| {
-            store.delivery_health()
-        });
+    let mut delivery_health = receipts::DeliveryHealth::default();
+    if let Some(store) = state.iris_receipts.as_ref() {
+        delivery_health.absorb(&store.delivery_health());
+    }
+    if let Some(store) = state.botsitter_receipts.as_ref() {
+        delivery_health.absorb(&store.delivery_health());
+    }
     serde_json::json!({
         "events_received": state.metrics.events_received.load(Ordering::Relaxed),
         "events_matched": state.metrics.events_matched.load(Ordering::Relaxed),
@@ -656,7 +769,7 @@ pub(crate) fn status_snapshot(state: &AppState) -> serde_json::Value {
         "actions_failed": state.metrics.actions_failed.load(Ordering::Relaxed),
         "uptime_seconds": state.metrics.started_at.elapsed().as_secs(),
         "handlers_loaded": state.handlers.len(),
-        "durable_deliveries": state.iris_receipts.is_some(),
+        "durable_deliveries": state.iris_receipts.is_some() || state.botsitter_receipts.is_some(),
         "deliveries": {
             "pending": delivery_health.pending,
             "attempting": delivery_health.attempting,
@@ -696,8 +809,25 @@ pub fn configured_state(secret: &str, config: RiteConfig) -> rite_core::Result<A
             path: state.path.clone(),
             max_receipts: state.max_receipts,
         });
+    let botsitter_config = config
+        .sources
+        .botsitter
+        .as_ref()
+        .filter(|botsitter| botsitter.enabled);
+    let botsitter = botsitter_config
+        .map(|botsitter| BotSitterSource::new(&botsitter.base_url, botsitter.api_key.as_deref()))
+        .transpose()?;
+    let botsitter_receipt_config = botsitter_config
+        .and_then(|botsitter| botsitter.receipt_state.as_ref())
+        .map(|state| ReceiptStoreConfig {
+            path: state.path.clone(),
+            max_receipts: state.max_receipts,
+        });
+    // One bounded delivery policy applies to whichever subscription source
+    // opted into durable receipts; when both do, the Iris section wins.
     let delivery_policy = iris_config
         .and_then(|iris| iris.receipt_state.as_ref())
+        .or_else(|| botsitter_config.and_then(|botsitter| botsitter.receipt_state.as_ref()))
         .map_or_else(DeliveryPolicy::default, |state| DeliveryPolicy {
             request_timeout: Duration::from_millis(state.delivery_timeout_ms),
             max_attempts: state.delivery_max_attempts,
@@ -719,6 +849,9 @@ pub fn configured_state(secret: &str, config: RiteConfig) -> rite_core::Result<A
         iris,
         iris_receipt_config,
         iris_receipts: None,
+        botsitter,
+        botsitter_receipt_config,
+        botsitter_receipts: None,
         delivery_policy,
         metrics: Arc::new(metrics),
     })
@@ -761,10 +894,31 @@ pub fn initialize_iris_receipts(state: &mut AppState) -> Result<(), String> {
     Ok(())
 }
 
+/// Initialize serving-only durable `BotSitter` receipt state before opening the
+/// listener. Read-only generated CLI operations call `configured_state` but
+/// never this function, so reading configuration cannot create, lock or alter
+/// durable subscription state.
+pub fn initialize_botsitter_receipts(state: &mut AppState) -> Result<(), String> {
+    let Some(config) = state.botsitter_receipt_config.clone() else {
+        return Ok(());
+    };
+    let botsitter = state
+        .botsitter
+        .as_ref()
+        .ok_or("BotSitter receipt_state requires an enabled botsitter source")?;
+    let store = ReceiptStore::open(&config, &botsitter.subscription_identity())
+        .map_err(|error| format!("BotSitter receipt state is unavailable: {error}"))?;
+    state.botsitter_receipts = Some(Arc::new(store));
+    Ok(())
+}
+
 /// Serve HTTP while supervising the coordinator as a process-critical task.
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> Result<(), String> {
     if state.iris_receipt_config.is_some() && state.iris_receipts.is_none() {
         return Err("durable Iris receipts require an initialized receipt store".to_owned());
+    }
+    if state.botsitter_receipt_config.is_some() && state.botsitter_receipts.is_none() {
+        return Err("durable BotSitter receipts require an initialized receipt store".to_owned());
     }
     if !state.metrics.watch_configs.is_empty() && state.metrics.watch_service.get().is_none() {
         return Err("configured watches require an initialized watch coordinator".to_owned());
@@ -783,6 +937,9 @@ pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> Result
         tasks: Vec::new(),
     };
     supervisor.tasks = start_iris_subscription_tasks(&state);
+    supervisor
+        .tasks
+        .extend(start_botsitter_subscription_tasks(&state));
     let watch_service = state.metrics.watch_service.get().cloned();
     let server = axum::serve(listener, app(state));
     if let Some(service) = watch_service {
@@ -889,12 +1046,71 @@ fn start_iris_subscription_tasks(state: &AppState) -> Vec<tokio::task::JoinHandl
     let (action_sender, action_receiver) = tokio::sync::mpsc::channel(64);
     let action_metrics = Arc::clone(&metrics);
     let source_task = tokio::spawn(iris.subscribe(sender));
-    let ingress_task = spawn_iris_ingress_task(metrics, watch_service, receiver, action_sender);
-    let action_task = spawn_iris_action_task(action_metrics, handlers, client, action_receiver);
+    let ingress_task =
+        spawn_subscription_ingress_task(metrics, watch_service, receiver, action_sender);
+    let action_task =
+        spawn_subscription_action_task(action_metrics, handlers, client, action_receiver);
     vec![source_task, ingress_task, action_task]
 }
 
-fn spawn_iris_ingress_task(
+/// Starts a `BotSitter` subscription for configurations without watches.
+///
+/// Configured watches require [`serve`], which owns and supervises the source tasks.
+pub fn start_botsitter_subscription(state: &AppState) {
+    if !state.metrics.watch_configs.is_empty() {
+        tracing::error!(
+            "configured watches require serve() to supervise the BotSitter subscription"
+        );
+        return;
+    }
+    if state.botsitter_receipt_config.is_some() && state.botsitter_receipts.is_none() {
+        tracing::error!("durable BotSitter receipts require an initialized receipt store");
+        return;
+    }
+    drop(start_botsitter_subscription_tasks(state));
+}
+
+/// Starts the `BotSitter` subscription and returns the spawned task handles.
+///
+/// Exposed so supervised serving can own the tasks and tests can end a run
+/// deterministically without leaving a detached poller behind.
+pub fn start_botsitter_subscription_tasks(state: &AppState) -> Vec<tokio::task::JoinHandle<()>> {
+    if !state.metrics.watch_runtime_is_supervised() {
+        tracing::error!(
+            "configured watches require supervised serving before the BotSitter subscription"
+        );
+        return Vec::new();
+    }
+    let Some(botsitter) = state.botsitter.clone() else {
+        return Vec::new();
+    };
+    let handlers = Arc::clone(&state.handlers);
+    let client = state.client.clone();
+    let metrics = Arc::clone(&state.metrics);
+    let watch_service = state.metrics.watch_service.get().cloned();
+    if let Some(receipts) = state.botsitter_receipts.clone() {
+        return start_durable_botsitter_tasks(
+            botsitter,
+            receipts,
+            handlers,
+            client,
+            metrics,
+            watch_service,
+            state.delivery_policy,
+        );
+    }
+    let (sender, receiver) = tokio::sync::mpsc::channel(64);
+    let (action_sender, action_receiver) = tokio::sync::mpsc::channel(64);
+    let action_metrics = Arc::clone(&metrics);
+    let source_task = tokio::spawn(botsitter.subscribe(sender));
+    let ingress_task =
+        spawn_subscription_ingress_task(metrics, watch_service, receiver, action_sender);
+    let action_task =
+        spawn_subscription_action_task(action_metrics, handlers, client, action_receiver);
+    vec![source_task, ingress_task, action_task]
+}
+
+fn spawn_subscription_ingress_task(
     metrics: Arc<Metrics>,
     watch_service: Option<Arc<WatchService>>,
     mut receiver: tokio::sync::mpsc::Receiver<RiteEvent>,
@@ -918,7 +1134,7 @@ fn spawn_iris_ingress_task(
     })
 }
 
-fn spawn_iris_action_task(
+fn spawn_subscription_action_task(
     action_metrics: Arc<Metrics>,
     handlers: Arc<Vec<RiteHandler>>,
     client: reqwest::Client,
@@ -929,7 +1145,7 @@ fn spawn_iris_action_task(
             if !action_metrics.watch_runtime_is_supervised() {
                 break;
             }
-            tracing::info!(source = %event.source, event_type = %event.event_type, action = ?event.action, "Iris event received");
+            tracing::info!(source = %event.source, event_type = %event.event_type, action = ?event.action, "subscription event received");
             let matched = handlers
                 .iter()
                 .filter(|handler| handler.matches(&event))
@@ -943,7 +1159,7 @@ fn spawn_iris_action_task(
                 if !action_metrics.watch_runtime_is_supervised() {
                     break;
                 }
-                tracing::info!(handler = %handler.name, "Iris event matched handler");
+                tracing::info!(handler = %handler.name, "subscription event matched handler");
                 let RiteAction::HttpPost {
                     url,
                     headers,
@@ -967,19 +1183,19 @@ fn spawn_iris_action_task(
                                 action_metrics
                                     .actions_succeeded
                                     .fetch_add(1, Ordering::Relaxed);
-                                tracing::info!(handler = %handler.name, "Iris event action completed");
+                                tracing::info!(handler = %handler.name, "subscription event action completed");
                             }
                             Ok(response) => {
                                 action_metrics
                                     .actions_failed
                                     .fetch_add(1, Ordering::Relaxed);
-                                tracing::warn!(handler = %handler.name, status = %response.status(), "Iris event action returned failure status");
+                                tracing::warn!(handler = %handler.name, status = %response.status(), "subscription event action returned failure status");
                             }
                             Err(_error) => {
                                 action_metrics
                                     .actions_failed
                                     .fetch_add(1, Ordering::Relaxed);
-                                tracing::warn!(handler = %handler.name, "Iris event action request failed");
+                                tracing::warn!(handler = %handler.name, "subscription event action request failed");
                             }
                         }
                     }
@@ -987,7 +1203,7 @@ fn spawn_iris_action_task(
                         action_metrics
                             .actions_failed
                             .fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(handler = %handler.name, error = %error, "Iris event action request could not be built");
+                        tracing::warn!(handler = %handler.name, error = %error, "subscription event action request could not be built");
                     }
                 }
             }
@@ -995,7 +1211,7 @@ fn spawn_iris_action_task(
     })
 }
 
-struct IrisWorkItem {
+struct DurableWorkItem {
     receipt_id: String,
 }
 
@@ -1021,7 +1237,7 @@ fn start_durable_iris_tasks(
     policy: DeliveryPolicy,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let (stream_sender, stream_receiver) = tokio::sync::mpsc::channel::<IrisStreamItem>(64);
-    let (work_sender, work_receiver) = tokio::sync::mpsc::channel::<IrisWorkItem>(64);
+    let (work_sender, work_receiver) = tokio::sync::mpsc::channel::<DurableWorkItem>(64);
     let (resume_sender, resume_receiver) = tokio::sync::watch::channel(receipts.checkpoint());
     let source_iris = iris.clone();
     let source_task = tokio::spawn(source_iris.subscribe_durable(stream_sender, resume_receiver));
@@ -1035,7 +1251,7 @@ fn start_durable_iris_tasks(
         stream_receiver,
         resume_sender,
     );
-    let action_task = spawn_durable_iris_action(
+    let action_task = spawn_durable_action(
         Arc::clone(&metrics),
         handlers.clone(),
         client,
@@ -1050,6 +1266,132 @@ fn start_durable_iris_tasks(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn start_durable_botsitter_tasks(
+    botsitter: BotSitterSource,
+    receipts: Arc<ReceiptStore>,
+    handlers: Arc<Vec<RiteHandler>>,
+    client: reqwest::Client,
+    metrics: Arc<Metrics>,
+    watch_service: Option<Arc<WatchService>>,
+    policy: DeliveryPolicy,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let (stream_sender, stream_receiver) = tokio::sync::mpsc::channel::<BotSitterStreamItem>(64);
+    let (work_sender, work_receiver) = tokio::sync::mpsc::channel::<DurableWorkItem>(64);
+    let (resume_sender, resume_receiver) = tokio::sync::watch::channel(receipts.checkpoint());
+    let source_task = tokio::spawn(botsitter.subscribe_durable(stream_sender, resume_receiver));
+    let ingress_task = spawn_durable_botsitter_ingress(
+        Arc::clone(&receipts),
+        Arc::clone(&handlers),
+        Arc::clone(&metrics),
+        watch_service.clone(),
+        work_sender.clone(),
+        stream_receiver,
+        resume_sender,
+    );
+    let action_task = spawn_durable_action(
+        Arc::clone(&metrics),
+        handlers.clone(),
+        client,
+        Arc::clone(&receipts),
+        policy,
+        work_sender.clone(),
+        work_receiver,
+    );
+    let replay_task =
+        spawn_pending_receipt_replay(receipts, handlers, metrics, watch_service, work_sender);
+    vec![source_task, ingress_task, action_task, replay_task]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_durable_botsitter_ingress(
+    receipts: Arc<ReceiptStore>,
+    handlers: Arc<Vec<RiteHandler>>,
+    metrics: Arc<Metrics>,
+    watch_service: Option<Arc<WatchService>>,
+    work_sender: tokio::sync::mpsc::Sender<DurableWorkItem>,
+    mut stream_receiver: tokio::sync::mpsc::Receiver<BotSitterStreamItem>,
+    resume: tokio::sync::watch::Sender<Option<String>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(item) = stream_receiver.recv().await {
+            if !metrics.watch_runtime_is_supervised() {
+                break;
+            }
+            match item {
+                BotSitterStreamItem::Control(BotSitterControl::Degraded { reason }) => {
+                    tracing::warn!(%reason, "BotSitter subscription entered a degraded state");
+                    if let Err(error) = receipts.mark_degraded(&reason, None) {
+                        tracing::error!(%error, "cannot persist BotSitter degraded state");
+                    }
+                }
+                BotSitterStreamItem::Skipped { cursor } => {
+                    if let Err(error) = receipts.advance_checkpoint(&cursor.to_string()) {
+                        tracing::error!(%error, "cannot persist BotSitter checkpoint");
+                        break;
+                    }
+                    resume.send_replace(Some(cursor.to_string()));
+                }
+                BotSitterStreamItem::Delivery(delivery) => {
+                    let plan = match handler_plan(handlers.as_slice(), &delivery.event) {
+                        Ok(plan) => plan,
+                        Err(error) => {
+                            tracing::error!(
+                                %error,
+                                change_id = %delivery.change_id,
+                                "cannot pin BotSitter handler plan; checkpoint not advanced"
+                            );
+                            break;
+                        }
+                    };
+                    let cursor = delivery.cursor.to_string();
+                    match receipts.commit_message(
+                        &delivery.change_id,
+                        delivery.task_id.as_deref(),
+                        Some(&cursor),
+                        &delivery.event,
+                        &plan,
+                    ) {
+                        Ok(CommitOutcome::Accepted) => {
+                            resume.send_replace(Some(cursor));
+                            metrics.events_received.fetch_add(1, Ordering::Relaxed);
+                            if !plan.handlers.is_empty() {
+                                metrics.events_matched.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if let Err(error) = dispatch_durable_event(
+                                &delivery.event,
+                                watch_service.as_ref(),
+                                &work_sender,
+                                delivery.change_id.clone(),
+                            )
+                            .await
+                            {
+                                tracing::error!(%error, "BotSitter event dispatch failed");
+                                break;
+                            }
+                        }
+                        Ok(CommitOutcome::Duplicate) => {
+                            tracing::info!(
+                                change_id = %delivery.change_id,
+                                disposition = receipts::DEDUPLICATED_DISPOSITION,
+                                "BotSitter replay deduplicated without a second receipt"
+                            );
+                            resume.send_replace(Some(cursor));
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                %error,
+                                "durable BotSitter receipt commit failed; checkpoint not advanced"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
 fn spawn_durable_iris_ingress(
     iris: IrisSource,
@@ -1057,7 +1399,7 @@ fn spawn_durable_iris_ingress(
     handlers: Arc<Vec<RiteHandler>>,
     metrics: Arc<Metrics>,
     watch_service: Option<Arc<WatchService>>,
-    work_sender: tokio::sync::mpsc::Sender<IrisWorkItem>,
+    work_sender: tokio::sync::mpsc::Sender<DurableWorkItem>,
     mut stream_receiver: tokio::sync::mpsc::Receiver<IrisStreamItem>,
     resume: tokio::sync::watch::Sender<Option<String>>,
 ) -> tokio::task::JoinHandle<()> {
@@ -1171,7 +1513,7 @@ fn spawn_durable_iris_ingress(
                             )
                             .await
                             {
-                                tracing::error!(%error, "Iris event dispatch failed");
+                                tracing::error!(%error, "subscription event dispatch failed");
                                 break;
                             }
                         }
@@ -1211,13 +1553,13 @@ fn pinned_handlers_or_block<'a>(
             tracing::error!(
                 receipt = %receipt_id,
                 %reason,
-                "pinned Iris handler configuration no longer matches; receipt retained"
+                "pinned handler configuration no longer matches; receipt retained"
             );
             if let Err(error) = receipts.mark_blocked(receipt_id, &reason) {
                 tracing::error!(
                     %error,
                     receipt = %receipt_id,
-                    "cannot persist blocked Iris receipt"
+                    "cannot persist blocked receipt"
                 );
             }
             None
@@ -1230,7 +1572,7 @@ fn spawn_pending_receipt_replay(
     handlers: Arc<Vec<RiteHandler>>,
     metrics: Arc<Metrics>,
     watch_service: Option<Arc<WatchService>>,
-    work_sender: tokio::sync::mpsc::Sender<IrisWorkItem>,
+    work_sender: tokio::sync::mpsc::Sender<DurableWorkItem>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let pending = receipts.pending();
@@ -1239,7 +1581,7 @@ fn spawn_pending_receipt_replay(
         }
         tracing::info!(
             count = pending.len(),
-            "replaying pending Iris receipts from durable state"
+            "replaying pending receipts from durable state"
         );
         for receipt in pending {
             if !metrics.watch_runtime_is_supervised() {
@@ -1269,7 +1611,7 @@ fn spawn_pending_receipt_replay(
             {
                 Ok(()) => {}
                 Err(error) => {
-                    tracing::error!(%error, receipt = %message_id, "pending Iris receipt replay stopped");
+                    tracing::error!(%error, receipt = %message_id, "pending receipt replay stopped");
                     return;
                 }
             }
@@ -1280,7 +1622,7 @@ fn spawn_pending_receipt_replay(
 async fn dispatch_durable_event(
     event: &RiteEvent,
     watch_service: Option<&Arc<WatchService>>,
-    work_sender: &tokio::sync::mpsc::Sender<IrisWorkItem>,
+    work_sender: &tokio::sync::mpsc::Sender<DurableWorkItem>,
     receipt_id: String,
 ) -> Result<(), String> {
     if let Some(watches) = watch_service
@@ -1289,19 +1631,19 @@ async fn dispatch_durable_event(
         return Err("watch observation failed".to_owned());
     }
     work_sender
-        .send(IrisWorkItem { receipt_id })
+        .send(DurableWorkItem { receipt_id })
         .await
-        .map_err(|_| "Iris action receiver stopped".to_owned())
+        .map_err(|_| "action receiver stopped".to_owned())
 }
 
-fn spawn_durable_iris_action(
+fn spawn_durable_action(
     action_metrics: Arc<Metrics>,
     handlers: Arc<Vec<RiteHandler>>,
     client: reqwest::Client,
     receipts: Arc<ReceiptStore>,
     policy: DeliveryPolicy,
-    work_sender: tokio::sync::mpsc::Sender<IrisWorkItem>,
-    mut action_receiver: tokio::sync::mpsc::Receiver<IrisWorkItem>,
+    work_sender: tokio::sync::mpsc::Sender<DurableWorkItem>,
+    mut action_receiver: tokio::sync::mpsc::Receiver<DurableWorkItem>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(item) = action_receiver.recv().await {
@@ -1325,7 +1667,7 @@ fn spawn_durable_iris_action(
                         tracing::info!(
                             receipt = %receipt_id,
                             matched = report.matched,
-                            "Iris event matched durable handlers"
+                            "subscription event matched durable handlers"
                         );
                     }
                     if report.accepted > 0 {
@@ -1357,14 +1699,14 @@ fn spawn_durable_iris_action(
 
 /// Re-enqueues a receipt when its earliest scheduled safe retry is due.
 fn schedule_retry_wakeup(
-    work_sender: tokio::sync::mpsc::Sender<IrisWorkItem>,
+    work_sender: tokio::sync::mpsc::Sender<DurableWorkItem>,
     receipt_id: String,
     deadline_ms: i64,
 ) {
     let delay_ms = deadline_ms.saturating_sub(receipts::now_millis()).max(0);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(u64::try_from(delay_ms).unwrap_or(0))).await;
-        let _ = work_sender.send(IrisWorkItem { receipt_id }).await;
+        let _ = work_sender.send(DurableWorkItem { receipt_id }).await;
     });
 }
 
@@ -1375,7 +1717,7 @@ async fn reconcile_retained(
     handlers: &[RiteHandler],
     metrics: &Metrics,
     watch_service: Option<&Arc<WatchService>>,
-    work_sender: &tokio::sync::mpsc::Sender<IrisWorkItem>,
+    work_sender: &tokio::sync::mpsc::Sender<DurableWorkItem>,
     mode: ReconcileMode,
     required_generation: u64,
 ) -> Result<u64, String> {
@@ -2710,7 +3052,7 @@ action = { type = "http_post", url = "https://example.test/hook?token=PRIVATE_CO
             socket
                 .write_all(response.as_bytes())
                 .await
-                .expect("Iris event writes");
+                .expect("subscription event writes");
             let _ = wait_for_shutdown.await;
         });
         let config_text = r#"[sources.iris]
@@ -3084,7 +3426,8 @@ action = { type = "http_post", url = "https://example.test/hook?token=PRIVATE_CO
             [
                 "github-pr-opened",
                 "discord-urgent-alert",
-                "inbox-attention"
+                "inbox-attention",
+                "botsitter-person-message"
             ]
         );
         assert!(

@@ -204,6 +204,44 @@ and remains non-durable. Durable delivery mode is opt-in for the Iris subscripti
 receipts only.
 
 
+### BotSitter change stream
+
+BotSitter publishes an ordered change stream and never wakes anyone itself; Rite is the
+consumer. When enabled, Rite follows `GET /changes` from the BotSitter contract, keeps a
+durable position and reconnects with exponential backoff (1–60 seconds). Reads are
+unauthenticated until BotSitter's own auth slice lands, so `api_key` is optional; when set
+it is sent only as the request's `Authorization` header and never appears in logs, status
+or durable state.
+
+```toml
+[sources.botsitter]
+enabled = true
+base_url = "http://botsitter.internal:9877"
+api_key = "..."
+
+[sources.botsitter.receipt_state]
+path = "/var/lib/rite/botsitter-receipts.json"
+max_receipts = 4096
+```
+
+Changes become `source = "botsitter"` events with `event_type` `message`, `question`,
+`answer`, `status` or `task`; metadata carries `topic_id`, `task_id`, `author_id`,
+`author_kind` (`person` or `agent`) and the change cursor. Topic and folder changes only
+advance the position. The first start with no durable position records a baseline at the
+current head so enabling the source never replays history; a `409 unknown_cursor` is
+recorded as a visible degraded state and rebaselines visibly. Reply only to people with a
+handler such as `match = { event_type = "message", author_kind = "person" }` (see
+`rite.example.toml`).
+
+With `receipt_state` configured, every deliverable change is committed with its cursor
+before the checkpoint advances, reusing the same durable receipt and per-handler delivery
+ledger as Iris under a `botsitter:<base_url>` subscription identity: a restarted stream
+resumes at the committed cursor, replayed change identities never dispatch a second action,
+and accepted per-handler deliveries are never repeated. Delivery policy fields are the
+same as under `[sources.iris.receipt_state]`, and `GET /status` reports the combined
+`durable_deliveries` and `deliveries` health of every active durable subscription.
+
+
 ## Self-hosting with Docker
 
 Published images are available from GitHub Container Registry after a release tag:
