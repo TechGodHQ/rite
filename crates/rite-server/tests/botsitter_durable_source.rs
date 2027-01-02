@@ -93,6 +93,8 @@ struct MessagesQuery {
     #[serde(default)]
     task_id: Option<String>,
     #[serde(default)]
+    before: Option<String>,
+    #[serde(default)]
     limit: Option<usize>,
 }
 
@@ -190,10 +192,24 @@ async fn messages(
         (left["created_at"].as_str(), left["id"].as_str())
             .cmp(&(right["created_at"].as_str(), right["id"].as_str()))
     });
-    if selected.len() > limit {
-        selected = selected.split_off(selected.len() - limit);
+    // `before` names the page immediately older, exactly as the contract's
+    // opaque message cursor does. The fixture uses the boundary message id.
+    if let Some(cursor) = query.before.as_deref() {
+        let position = selected
+            .iter()
+            .position(|message| message["id"] == json!(cursor))
+            .unwrap_or(0);
+        selected.truncate(position);
     }
-    Json(json!({"messages": selected, "next_cursor": null}))
+    let next_cursor = if selected.len() > limit {
+        let page_start = selected.len() - limit;
+        let next = selected[page_start]["id"].as_str().map(str::to_owned);
+        selected = selected.split_off(page_start);
+        next
+    } else {
+        None
+    };
+    Json(json!({"messages": selected, "next_cursor": next_cursor}))
 }
 
 async fn task_get(
@@ -571,6 +587,77 @@ async fn person_message_is_delivered_once_and_restart_repeats_nothing() {
         received.lock().expect("received").len(),
         2,
         "resumed stream neither loses nor repeats accepted deliveries"
+    );
+
+    for task in tasks {
+        task.abort();
+    }
+    receiver_task.abort();
+}
+
+#[tokio::test]
+async fn older_message_is_resolved_beyond_the_newest_message_page() {
+    let directory = temporary_directory();
+    let receipts_path = directory.join("botsitter-receipts.json");
+    let (action_url, received, receiver_task) = start_receiver().await;
+    let fixture = Fixture::start().await;
+    let key = "synthetic-botsitter-marker";
+    let config_text = config_text(&fixture.url(), &action_url, &receipts_path, key);
+    let topic_id = "00000000-0000-0000-0000-000000000001";
+    let person_id = "00000000-0000-0000-0000-0000000000aa";
+    let agent_id = "00000000-0000-0000-0000-0000000000bb";
+
+    let mut state = state_for(&config_text);
+    initialize_with_retry(&mut state).await;
+    let tasks = start_botsitter_subscription_tasks(&state);
+    wait_for_checkpoint(&receipts_path, "0", Duration::from_secs(10)).await;
+    for task in tasks {
+        task.abort();
+    }
+    drop(state);
+    sleep(Duration::from_millis(300)).await;
+
+    // One person message, then more than the 200-message page limit of newer
+    // agent messages in the same topic thread, before the stream is resumed.
+    fixture.post_message(
+        topic_id,
+        person_id,
+        "person",
+        "older person message",
+        "2027-01-02T00:00:00Z",
+    );
+    for index in 1..=250 {
+        let occurred_at = format!(
+            "2027-01-02T{:02}:{:02}:{:02}Z",
+            index / 3600,
+            (index / 60) % 60,
+            index % 60
+        );
+        fixture.post_message(
+            topic_id,
+            agent_id,
+            "agent",
+            &format!("agent follow-up {index}"),
+            &occurred_at,
+        );
+    }
+
+    let mut state = state_for(&config_text);
+    initialize_with_retry(&mut state).await;
+    let tasks = start_botsitter_subscription_tasks(&state);
+    // The first replayed change is older than the newest page; resolving it
+    // must follow next_cursor and still deliver exactly the person message.
+    wait_for_count(&received, 1, Duration::from_secs(60)).await;
+    let delivered = received.lock().expect("received")[0].clone();
+    assert_eq!(delivered["event_type"], json!("message"));
+    assert_eq!(delivered["metadata"]["author_id"], json!(person_id));
+    assert_eq!(delivered["metadata"]["author_kind"], json!("person"));
+    wait_for_checkpoint(&receipts_path, "502", Duration::from_secs(60)).await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        received.lock().expect("received").len(),
+        1,
+        "agent-authored follow-ups are never delivered to the person handler"
     );
 
     for task in tasks {

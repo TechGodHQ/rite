@@ -268,37 +268,54 @@ impl BotSitterSource {
                         "BotSitter message change carries neither topic_id nor task_id".into(),
                     ));
                 };
-                let page = self
-                    .fetch_json(
-                        "/messages",
-                        &[
-                            (key, value.clone()),
-                            ("limit", ENTITY_PAGE_LIMIT.to_string()),
-                        ],
-                    )
-                    .await
-                    .map_err(|error| {
-                        RiteError::Action(format!("BotSitter message read failed: {error:?}"))
-                    })?;
-                let messages = page
-                    .get("messages")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        RiteError::Parse("BotSitter message page has no messages".into())
-                    })?;
-                messages
-                    .iter()
-                    .find(|message| {
+                // `message_list` returns the newest page first, so the change's
+                // message can sit on an older page after a busy thread. Follow
+                // `next_cursor` through `before` until the id is found; a
+                // closed cursor chain fails the change closed.
+                let mut before: Option<String> = None;
+                loop {
+                    let mut query = vec![
+                        (key, value.clone()),
+                        ("limit", ENTITY_PAGE_LIMIT.to_string()),
+                    ];
+                    if let Some(cursor) = &before {
+                        query.push(("before", cursor.clone()));
+                    }
+                    let page = self
+                        .fetch_json("/messages", &query)
+                        .await
+                        .map_err(|error| {
+                            RiteError::Action(format!("BotSitter message read failed: {error:?}"))
+                        })?;
+                    let messages =
+                        page.get("messages")
+                            .and_then(Value::as_array)
+                            .ok_or_else(|| {
+                                RiteError::Parse("BotSitter message page has no messages".into())
+                            })?;
+                    if let Some(message) = messages.iter().find(|message| {
                         message.get("id").and_then(Value::as_str) == Some(change.entity_id.as_str())
-                    })
-                    .cloned()
-                    .map(Some)
-                    .ok_or_else(|| {
-                        RiteError::Parse(format!(
-                            "BotSitter message {} is missing from its thread",
-                            change.entity_id
-                        ))
-                    })
+                    }) {
+                        return Ok(Some(message.clone()));
+                    }
+                    match page.get("next_cursor").and_then(Value::as_str) {
+                        Some(cursor) if before.as_deref() != Some(cursor) => {
+                            before = Some(cursor.to_owned());
+                        }
+                        Some(_) => {
+                            return Err(RiteError::Parse(format!(
+                                "BotSitter message paging did not advance while resolving {}",
+                                change.entity_id
+                            )));
+                        }
+                        None => {
+                            return Err(RiteError::Parse(format!(
+                                "BotSitter message {} is missing from its thread",
+                                change.entity_id
+                            )));
+                        }
+                    }
+                }
             }
             "question" if matches!(change.action.as_str(), "created" | "updated") => {
                 let task_id = change.task_id.as_deref().ok_or_else(|| {
